@@ -16,32 +16,54 @@ use macro_engine::start_macro_engine;
 use tray::{start_tray, TrayEvent, TrayHandle};
 use ui::LogiLiteApp;
 
+fn short_tray_name(name: &str) -> String {
+    let mut s = name.trim().to_string();
+    for suffix in [
+        " LIGHTSPEED Wireless RGB Mechanical Gaming Keyboard",
+        " Wireless RGB Mechanical Gaming Keyboard",
+        " Wireless Mechanical Gaming Keyboard",
+        " Wireless Gaming Mouse",
+        " Gaming Mouse",
+        " Gaming Keyboard",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim().to_string();
+            break;
+        }
+    }
+    if s.chars().count() > 22 {
+        s = s.chars().take(21).collect::<String>() + "…";
+    }
+    s
+}
+
 fn build_tray_tooltip(snap: &DeviceSnapshot) -> (String, Option<u8>, bool) {
     if snap.devices.is_empty() {
         return ("G-Lite - 未检测到设备".into(), None, false);
     }
 
-    let mut parts = Vec::new();
+    let mut lines = Vec::new();
     let mut min_bat: Option<u8> = None;
     let mut any_charging = false;
 
     for dev in &snap.devices {
+        let label = short_tray_name(&dev.name);
         if let Some(ref b) = dev.battery {
             min_bat = Some(min_bat.map_or(b.percentage, |m| m.min(b.percentage)));
             if b.state.is_charging() {
                 any_charging = true;
             }
             let chg = if b.state.is_charging() { "⚡" } else { "" };
-            parts.push(format!("{}: {}%{}", dev.name, b.percentage, chg));
+            lines.push(format!("{}: {}%{}", label, b.percentage, chg));
         } else {
-            parts.push(dev.name.clone());
+            lines.push(label);
         }
     }
 
     let tip = format!(
         "G-Lite v{}\n{}",
         env!("CARGO_PKG_VERSION"),
-        parts.join(" | ")
+        lines.join("\n")
     );
     (tip, min_bat, any_charging)
 }
