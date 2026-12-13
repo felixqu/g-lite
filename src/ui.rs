@@ -66,6 +66,8 @@ pub struct LogiLiteApp {
     dpi_draft: u16,
     dpi_last_hw: u16,
     dpi_draft_dev: String,
+    editing_dpi_presets: bool,
+    new_dpi_preset: u16,
     rgb_draft: RgbConfig,
     rgb_draft_dev: String,
     // New macro form
@@ -106,6 +108,8 @@ impl LogiLiteApp {
             dpi_draft: 800,
             dpi_last_hw: 0,
             dpi_draft_dev: String::new(),
+            editing_dpi_presets: false,
+            new_dpi_preset: 1000,
             rgb_draft: RgbConfig::default(),
             rgb_draft_dev: String::new(),
             new_macro_name: String::new(),
@@ -143,6 +147,15 @@ impl LogiLiteApp {
     fn save_ui_config(&mut self) {
         self.config.device_dpi = AppConfig::load().device_dpi;
         self.config.save();
+    }
+
+    fn normalize_and_save_dpi_presets(&mut self) {
+        self.config.dpi_presets.sort_unstable();
+        self.config.dpi_presets.dedup();
+        if self.config.dpi_presets.is_empty() {
+            self.config.dpi_presets = vec![400, 800, 1200, 1600, 3200];
+        }
+        self.save_ui_config();
     }
 
     fn quit_now(&self, ctx: &egui::Context) {
@@ -634,42 +647,189 @@ impl LogiLiteApp {
                 }
 
                 ui.add_space(14.0);
-                ui.label(
-                    RichText::new("快捷 DPI 挡位")
-                        .size(12.0)
-                        .strong()
-                        .color(TEXT_SECONDARY),
-                );
-                ui.add_space(6.0);
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                    let presets = self.config.dpi_presets.clone();
-                    for val in presets {
-                        let clamped = val.clamp(dpi.min_dpi, dpi.max_dpi);
-                        let is_cur = dpi.current_dpi == clamped;
-                        let btn = egui::Button::new(
-                            RichText::new(format!("{}", clamped))
-                                .size(13.5)
-                                .strong()
-                                .color(if is_cur { Color32::WHITE } else { TEXT_PRIMARY }),
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("快捷 DPI 挡位")
+                            .size(12.0)
+                            .strong()
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let edit_btn = egui::Button::new(
+                            RichText::new(if self.editing_dpi_presets {
+                                "✓ 完成保存"
+                            } else {
+                                "✎ 编辑挡位"
+                            })
+                            .size(11.5)
+                            .color(if self.editing_dpi_presets {
+                                Color32::WHITE
+                            } else {
+                                TEXT_SECONDARY
+                            }),
                         )
-                        .fill(if is_cur { ACCENT_FILL } else { BG_ELEVATED })
+                        .fill(if self.editing_dpi_presets {
+                            ACCENT_FILL
+                        } else {
+                            BG_ELEVATED
+                        })
                         .stroke(Stroke::new(
                             1.0_f32,
-                            if is_cur { ACCENT } else { BORDER_SUBTLE },
+                            if self.editing_dpi_presets {
+                                ACCENT
+                            } else {
+                                BORDER_SUBTLE
+                            },
                         ))
-                        .rounding(Rounding::same(9.0))
-                        .min_size(Vec2::new(86.0, 38.0));
-                        if ui.add(btn).clicked() {
-                            self.dpi_draft = clamped;
-                            self.manager.send(DeviceCommand::SetDpi {
-                                device_id: dev.id.clone(),
-                                dpi: clamped,
-                            });
+                        .rounding(Rounding::same(6.0))
+                        .min_size(Vec2::new(78.0, 24.0));
+                        if ui.add(edit_btn).clicked() {
+                            if self.editing_dpi_presets {
+                                self.normalize_and_save_dpi_presets();
+                                self.editing_dpi_presets = false;
+                                self.toast_msg = Some("快捷 DPI 挡位已保存".into());
+                            } else {
+                                self.new_dpi_preset = self.dpi_draft;
+                                self.editing_dpi_presets = true;
+                            }
                         }
-                    }
+
+                        if self.editing_dpi_presets {
+                            let reset_btn = egui::Button::new(
+                                RichText::new("↺ 恢复默认")
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .fill(BG_ELEVATED)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(72.0, 24.0));
+                            if ui.add(reset_btn).clicked() {
+                                self.config.dpi_presets = vec![400, 800, 1200, 1600, 3200];
+                                self.save_ui_config();
+                                self.toast_msg = Some("已恢复默认 DPI 挡位".into());
+                            }
+                        }
+                    });
                 });
+                ui.add_space(6.0);
+
+                if !self.editing_dpi_presets {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                        let presets = self.config.dpi_presets.clone();
+                        for val in presets {
+                            let clamped = val.clamp(dpi.min_dpi, dpi.max_dpi);
+                            let is_cur = dpi.current_dpi == clamped;
+                            let btn = egui::Button::new(
+                                RichText::new(format!("{}", clamped))
+                                    .size(13.5)
+                                    .strong()
+                                    .color(if is_cur { Color32::WHITE } else { TEXT_PRIMARY }),
+                            )
+                            .fill(if is_cur { ACCENT_FILL } else { BG_ELEVATED })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if is_cur { ACCENT } else { BORDER_SUBTLE },
+                            ))
+                            .rounding(Rounding::same(9.0))
+                            .min_size(Vec2::new(86.0, 38.0));
+                            if ui.add(btn).clicked() {
+                                self.dpi_draft = clamped;
+                                self.manager.send(DeviceCommand::SetDpi {
+                                    device_id: dev.id.clone(),
+                                    dpi: clamped,
+                                });
+                            }
+                        }
+                    });
+                } else {
+                    let mut remove_idx: Option<usize> = None;
+                    let mut edited = false;
+                    let can_delete = self.config.dpi_presets.len() > 1;
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                        for (idx, val) in self.config.dpi_presets.iter_mut().enumerate() {
+                            Frame::none()
+                                .fill(BG_ELEVATED)
+                                .rounding(Rounding::same(8.0))
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .inner_margin(Margin::symmetric(8.0, 4.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let dv = egui::DragValue::new(val)
+                                            .range(dpi.min_dpi..=dpi.max_dpi)
+                                            .speed(50.0)
+                                            .suffix(" DPI");
+                                        if ui.add_sized([74.0, 24.0], dv).changed() {
+                                            edited = true;
+                                        }
+                                        if can_delete {
+                                            let del = egui::Button::new(
+                                                RichText::new("×").size(13.0).color(RED),
+                                            )
+                                            .fill(RED_SOFT)
+                                            .stroke(Stroke::NONE)
+                                            .rounding(Rounding::same(5.0))
+                                            .min_size(Vec2::new(22.0, 22.0));
+                                            if ui.add(del).on_hover_text("删除此挡位").clicked() {
+                                                remove_idx = Some(idx);
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+                    });
+
+                    if let Some(i) = remove_idx {
+                        self.config.dpi_presets.remove(i);
+                        self.save_ui_config();
+                    } else if edited {
+                        self.save_ui_config();
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("新增挡位：")
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                        let add_dv = egui::DragValue::new(&mut self.new_dpi_preset)
+                            .range(dpi.min_dpi..=dpi.max_dpi)
+                            .speed(50.0)
+                            .suffix(" DPI");
+                        let add_resp = ui.add_sized([88.0, 28.0], add_dv);
+                        let enter_pressed = add_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                        let add_btn = egui::Button::new(
+                            RichText::new("＋ 添加")
+                                .size(12.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ACCENT_FILL)
+                        .rounding(Rounding::same(7.0))
+                        .min_size(Vec2::new(66.0, 28.0));
+
+                        if (ui.add(add_btn).clicked() || enter_pressed)
+                            && self.config.dpi_presets.len() < 10
+                        {
+                            let v = self.new_dpi_preset.clamp(dpi.min_dpi, dpi.max_dpi);
+                            self.config.dpi_presets.push(v);
+                            self.normalize_and_save_dpi_presets();
+                            self.toast_msg = Some(format!("已添加快捷挡位 {} DPI", v));
+                        }
+                        ui.label(
+                            RichText::new("（支持点击数字直接输入，最多 10 挡，保存后自动升序排列）")
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                }
             } else {
                 ui.label(
                     RichText::new("当前设备不包含光学传感器 DPI 接口（例如键盘设备）。")
