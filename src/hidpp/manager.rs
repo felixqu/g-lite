@@ -671,6 +671,9 @@ fn handle_command(
         DeviceCommand::SetReportRate { device_id, hz } => {
             let msg = if let Some(d) = live_devices.iter_mut().find(|d| d.state.id == device_id) {
                 let mut auto_switched = false;
+                if let Some(ob_live) = features::get_onboard_info(&d.hid, d.dev_idx, &d.features) {
+                    d.state.onboard = Some(ob_live);
+                }
                 if d.state
                     .onboard
                     .as_ref()
@@ -681,13 +684,27 @@ fn handle_command(
                             ob.is_onboard_mode = false;
                         }
                         auto_switched = true;
-                        std::thread::sleep(std::time::Duration::from_millis(40));
+                        thread::sleep(Duration::from_millis(50));
                     }
                 }
 
-                match features::set_report_rate_hz(&d.hid, d.dev_idx, &d.features, hz) {
+                let mut res = features::set_report_rate_hz(&d.hid, d.dev_idx, &d.features, hz);
+                if res.is_err() {
+                    let _ = d.reopen_hid();
+                    thread::sleep(Duration::from_millis(40));
+                    if features::set_onboard_mode(&d.hid, d.dev_idx, &d.features, false).is_ok() {
+                        if let Some(ref mut ob) = d.state.onboard {
+                            ob.is_onboard_mode = false;
+                        }
+                        auto_switched = true;
+                        thread::sleep(Duration::from_millis(60));
+                    }
+                    res = features::set_report_rate_hz(&d.hid, d.dev_idx, &d.features, hz);
+                }
+
+                match res {
                     Ok(()) => {
-                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        thread::sleep(Duration::from_millis(120));
                         if let Some((actual_hz, sup)) =
                             features::get_report_rate_hz(&d.hid, d.dev_idx, &d.features)
                         {
@@ -704,7 +721,7 @@ fn handle_command(
                                 }
                             } else {
                                 format!(
-                                    "{} 固件保持回报率 {} Hz（可能需要切换板载/主机模式）",
+                                    "{} 固件保持 {} Hz（可在「板载内存」页切换至对应回报率的配置槽位，如 Profile #1）",
                                     d.state.name, actual_hz
                                 )
                             }

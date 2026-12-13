@@ -1,6 +1,6 @@
 [package]
 name = "g-lite"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 description = "G-Lite: Ultra-lightweight open-source HID++ 2.0/4.2 control center for Logitech G peripherals on Windows"
 
