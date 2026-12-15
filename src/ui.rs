@@ -184,7 +184,12 @@ impl eframe::App for LogiLiteApp {
         }
 
         self.handle_tray_events(ctx);
-        ctx.request_repaint_after(Duration::from_millis(300));
+
+        // Do NOT schedule continuous repaints or render OpenGL frames while hidden in tray
+        // (avoids eframe/winit/WGL 100%-core busy-spinning when SW_HIDE is active).
+        if !self.tray.is_main_window_visible() {
+            return;
+        }
 
         let snap = self.manager.snapshot.lock().unwrap().clone();
 

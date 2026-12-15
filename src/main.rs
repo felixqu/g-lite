@@ -156,6 +156,7 @@ fn main() -> eframe::Result<()> {
         let (tip, min_bat, any_chg) = build_tray_tooltip(snap);
         let t = TrayHandle;
         t.update(tip, min_bat, any_chg);
+        t.request_repaint_if_visible();
     }));
 
     let app_icon = egui::IconData {

@@ -119,6 +119,30 @@ impl TrayHandle {
         false
     }
 
+    /// Check whether the main window is currently visible on screen.
+    pub fn is_main_window_visible(&self) -> bool {
+        if let Some(shared) = TRAY_STATE.get() {
+            let hwnd = shared.lock().unwrap().main_hwnd;
+            if hwnd != 0 {
+                return unsafe { IsWindowVisible(hwnd as HWND) != 0 };
+            }
+        }
+        false
+    }
+
+    /// Request an egui repaint ONLY when the main window is actually visible,
+    /// avoiding OpenGL/winit busy-spinning while hidden in the system tray.
+    pub fn request_repaint_if_visible(&self) {
+        if !self.is_main_window_visible() {
+            return;
+        }
+        if let Some(shared) = TRAY_STATE.get() {
+            if let Some(ctx) = shared.lock().unwrap().egui_ctx.clone() {
+                ctx.request_repaint();
+            }
+        }
+    }
+
     /// Show and bring the main window to foreground directly via Win32 + egui wake.
     pub fn show_main_window(&self) {
         restore_main_window_now();

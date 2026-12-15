@@ -124,7 +124,7 @@ fn worker_loop(
         let wait_ms = if has_anim && system_idle_ms() < 45_000 {
             40
         } else {
-            80
+            250
         };
 
         // 1. Drain any pending UI commands immediately
