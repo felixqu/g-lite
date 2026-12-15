@@ -1,6 +1,6 @@
 [package]
 name = "g-lite"
-version = "0.4.5"
+version = "0.4.7"
 edition = "2021"
 description = "G-Lite: Ultra-lightweight open-source HID++ 2.0/4.2 control center for Logitech G peripherals on Windows"
 
@@ -17,6 +17,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Threading",
+    "Win32_System_Memory",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",

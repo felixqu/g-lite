@@ -149,7 +149,7 @@ fn main() -> eframe::Result<()> {
     let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
     let tray = start_tray(tray_tx);
     if start_minimized {
-        tray.schedule_startup_hide();
+        tray.mark_started_hidden();
     }
 
     let manager = start_device_manager(Arc::new(|snap| {
@@ -169,10 +169,11 @@ fn main() -> eframe::Result<()> {
         .with_title(tray::MAIN_WINDOW_TITLE)
         .with_icon(app_icon)
         .with_inner_size([1040.0, 680.0])
-        .with_min_inner_size([840.0, 560.0])
-        .with_visible(!start_minimized);
+        .with_min_inner_size([840.0, 560.0]);
     if start_minimized {
-        // Place off-screen & hide taskbar button so eframe's frame-1 SW_SHOW causes zero visual flash
+        // Keep window WS_VISIBLE off-screen with WS_EX_TOOLWINDOW (no taskbar, no Alt+Tab, zero flash)
+        // so eframe 0.29 receives WM_PAINT and settles into ControlFlow::Wait (0.0% CPU) instead of
+        // spinning forever in ControlFlow::Poll on SW_HIDE.
         vp = vp.with_position([-32000.0, -32000.0]).with_taskbar(false);
     }
 

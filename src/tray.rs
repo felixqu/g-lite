@@ -16,6 +16,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HBITMAP,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
@@ -23,13 +25,13 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HICON, ICONINFO,
-    MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HICON, ICONINFO, MF_SEPARATOR,
+    MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+    WM_RBUTTONUP, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 pub const MAIN_WINDOW_TITLE: &str = concat!("G-Lite v", env!("CARGO_PKG_VERSION"));
@@ -43,7 +45,7 @@ const MENU_REFRESH: usize = 1002;
 const MENU_QUIT: usize = 1003;
 
 static FORCE_QUIT: AtomicBool = AtomicBool::new(false);
-static USER_OPENED_WINDOW: AtomicBool = AtomicBool::new(false);
+static HIDDEN_TO_TRAY: AtomicBool = AtomicBool::new(false);
 static NEEDS_CENTER_ON_FIRST_SHOW: AtomicBool = AtomicBool::new(false);
 
 pub fn is_force_quit() -> bool {
@@ -71,6 +73,7 @@ struct TrayVisual {
 struct SharedTray {
     tray_hwnd: isize,
     main_hwnd: isize,
+    saved_pos: Option<(i32, i32)>,
     egui_ctx: Option<egui::Context>,
     visual: TrayVisual,
     tx: Sender<TrayEvent>,
@@ -103,15 +106,60 @@ impl TrayHandle {
         }
     }
 
-    /// Hide the main window to the system tray using native Win32 ShowWindow(SW_HIDE).
-    /// Returns true if the main window HWND was found and hidden.
+    /// Mark that the app launched silently off-screen into the tray.
+    pub fn mark_started_hidden(&self) {
+        HIDDEN_TO_TRAY.store(true, Ordering::SeqCst);
+        NEEDS_CENTER_ON_FIRST_SHOW.store(true, Ordering::SeqCst);
+        // Trim unused OpenGL/font pages once eframe finishes frame 1 and settles into Wait
+        thread::spawn(|| {
+            thread::sleep(Duration::from_millis(1500));
+            if HIDDEN_TO_TRAY.load(Ordering::SeqCst) {
+                trim_working_set();
+            }
+        });
+    }
+
+    /// Hide the main window to the system tray by parking it off-screen as a WS_EX_TOOLWINDOW
+    /// (zero pixels on screen, removed from taskbar & Alt+Tab) while keeping WS_VISIBLE so
+    /// eframe 0.29 receives WM_PAINT and settles into ControlFlow::Wait (0.0% CPU).
     pub fn hide_main_window(&self) -> bool {
         self.ensure_main_hwnd();
+        HIDDEN_TO_TRAY.store(true, Ordering::SeqCst);
         if let Some(shared) = TRAY_STATE.get() {
-            let hwnd = shared.lock().unwrap().main_hwnd;
+            let hwnd = {
+                let mut g = shared.lock().unwrap();
+                let h = g.main_hwnd;
+                if h != 0 {
+                    unsafe {
+                        let mut rc: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+                        if GetWindowRect(h as HWND, &mut rc) != 0 && rc.left > -10000 {
+                            g.saved_pos = Some((rc.left, rc.top));
+                        }
+                    }
+                }
+                h
+            };
             if hwnd != 0 {
                 unsafe {
-                    ShowWindow(hwnd as HWND, SW_HIDE);
+                    let h = hwnd as HWND;
+                    // Toggle SW_HIDE -> update exstyle -> park off-screen -> SW_SHOWNOACTIVATE
+                    // so Explorer removes the taskbar icon while eframe stays in Wait (0% CPU).
+                    ShowWindow(h, SW_HIDE);
+                    let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                    let new_ex =
+                        (ex & !(WS_EX_APPWINDOW as isize)) | (WS_EX_TOOLWINDOW as isize);
+                    SetWindowLongPtrW(h, GWL_EXSTYLE, new_ex);
+                    SetWindowPos(
+                        h,
+                        null_mut(),
+                        -32000,
+                        -32000,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                    ShowWindow(h, SW_SHOWNOACTIVATE);
+                    trim_working_set();
                 }
                 return true;
             }
@@ -119,19 +167,12 @@ impl TrayHandle {
         false
     }
 
-    /// Check whether the main window is currently visible on screen.
+    /// Check whether the main window is currently shown to the user (not parked in tray).
     pub fn is_main_window_visible(&self) -> bool {
-        if let Some(shared) = TRAY_STATE.get() {
-            let hwnd = shared.lock().unwrap().main_hwnd;
-            if hwnd != 0 {
-                return unsafe { IsWindowVisible(hwnd as HWND) != 0 };
-            }
-        }
-        false
+        !HIDDEN_TO_TRAY.load(Ordering::SeqCst)
     }
 
-    /// Request an egui repaint ONLY when the main window is actually visible,
-    /// avoiding OpenGL/winit busy-spinning while hidden in the system tray.
+    /// Request an egui repaint ONLY when the main window is actually visible.
     pub fn request_repaint_if_visible(&self) {
         if !self.is_main_window_visible() {
             return;
@@ -146,35 +187,6 @@ impl TrayHandle {
     /// Show and bring the main window to foreground directly via Win32 + egui wake.
     pub fn show_main_window(&self) {
         restore_main_window_now();
-    }
-
-    /// Reliably hide the window right after startup even when eframe 0.29 forces ShowWindow(SW_SHOW)
-    /// at the end of frame 1. Stops immediately once the user clicks the tray icon to open the window.
-    pub fn schedule_startup_hide(&self) {
-        USER_OPENED_WINDOW.store(false, Ordering::SeqCst);
-        NEEDS_CENTER_ON_FIRST_SHOW.store(true, Ordering::SeqCst);
-        thread::Builder::new()
-            .name("startup-hide-watcher".into())
-            .spawn(|| {
-                for _ in 0..130 {
-                    if USER_OPENED_WINDOW.load(Ordering::SeqCst) || is_force_quit() {
-                        break;
-                    }
-                    let hwnd = find_main_hwnd();
-                    if hwnd != 0 {
-                        if let Some(shared) = TRAY_STATE.get() {
-                            shared.lock().unwrap().main_hwnd = hwnd;
-                        }
-                        unsafe {
-                            if IsWindowVisible(hwnd as HWND) != 0 {
-                                ShowWindow(hwnd as HWND, SW_HIDE);
-                            }
-                        }
-                    }
-                    thread::sleep(Duration::from_millis(15));
-                }
-            })
-            .ok();
     }
 
     pub fn update(&self, tooltip: String, min_battery: Option<u8>, any_charging: bool) {
@@ -209,22 +221,28 @@ impl TrayHandle {
     }
 }
 
+fn trim_working_set() {
+    unsafe {
+        SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+    }
+}
+
 fn find_main_hwnd() -> isize {
     let title: Vec<u16> = format!("{}\0", MAIN_WINDOW_TITLE).encode_utf16().collect();
     unsafe { FindWindowW(null(), title.as_ptr()) as isize }
 }
 
 fn restore_main_window_now() {
-    USER_OPENED_WINDOW.store(true, Ordering::SeqCst);
+    let was_hidden = HIDDEN_TO_TRAY.swap(false, Ordering::SeqCst);
     let Some(shared) = TRAY_STATE.get() else {
         return;
     };
-    let (mut main_hwnd, ctx) = {
+    let (mut main_hwnd, saved_pos, ctx) = {
         let mut g = shared.lock().unwrap();
         if g.main_hwnd == 0 || unsafe { IsWindow(g.main_hwnd as HWND) == 0 } {
             g.main_hwnd = find_main_hwnd();
         }
-        (g.main_hwnd, g.egui_ctx.clone())
+        (g.main_hwnd, g.saved_pos, g.egui_ctx.clone())
     };
 
     if main_hwnd == 0 {
@@ -234,21 +252,21 @@ fn restore_main_window_now() {
     if main_hwnd != 0 {
         unsafe {
             let hwnd = main_hwnd as HWND;
-            // If started off-screen for zero-flash silent launch, center on primary monitor before showing
-            if NEEDS_CENTER_ON_FIRST_SHOW.swap(false, Ordering::SeqCst) {
-                let mut rc: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
-                let (w, h) = if GetWindowRect(hwnd, &mut rc) != 0 {
-                    ((rc.right - rc.left).max(840), (rc.bottom - rc.top).max(560))
+            if was_hidden || NEEDS_CENTER_ON_FIRST_SHOW.load(Ordering::SeqCst) {
+                let (x, y) = if !NEEDS_CENTER_ON_FIRST_SHOW.swap(false, Ordering::SeqCst) {
+                    if let Some((sx, sy)) = saved_pos {
+                        (sx, sy)
+                    } else {
+                        center_pos_for(hwnd)
+                    }
                 } else {
-                    (1040, 680)
+                    center_pos_for(hwnd)
                 };
-                let sw = GetSystemMetrics(SM_CXSCREEN).max(w);
-                let sh = GetSystemMetrics(SM_CYSCREEN).max(h);
-                let x = ((sw - w) / 2).max(0);
-                let y = ((sh - h) / 2).max(0);
-                // Restore normal taskbar button before showing
+                // Toggle SW_HIDE -> restore WS_EX_APPWINDOW -> move onscreen -> SW_SHOW
+                ShowWindow(hwnd, SW_HIDE);
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let new_ex = (ex & !(WS_EX_TOOLWINDOW as isize)) | (WS_EX_APPWINDOW as isize);
+                let new_ex =
+                    (ex & !(WS_EX_TOOLWINDOW as isize)) | (WS_EX_APPWINDOW as isize);
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
                 SetWindowPos(
                     hwnd,
@@ -259,9 +277,6 @@ fn restore_main_window_now() {
                     0,
                     SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
                 );
-            }
-            if IsWindowVisible(hwnd) == 0 {
-                ShowWindow(hwnd, SW_SHOW);
             }
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
@@ -278,6 +293,18 @@ fn restore_main_window_now() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.request_repaint();
     }
+}
+
+unsafe fn center_pos_for(hwnd: HWND) -> (i32, i32) {
+    let mut rc: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+    let (w, h) = if GetWindowRect(hwnd, &mut rc) != 0 {
+        ((rc.right - rc.left).max(840), (rc.bottom - rc.top).max(560))
+    } else {
+        (1040, 680)
+    };
+    let sw = GetSystemMetrics(SM_CXSCREEN).max(w);
+    let sh = GetSystemMetrics(SM_CYSCREEN).max(h);
+    (((sw - w) / 2).max(0), ((sh - h) / 2).max(0))
 }
 
 fn quit_application_now(tray_hwnd: HWND) {
@@ -330,6 +357,7 @@ pub fn start_tray(tx: Sender<TrayEvent>) -> TrayHandle {
         Arc::new(Mutex::new(SharedTray {
             tray_hwnd: 0,
             main_hwnd: 0,
+            saved_pos: None,
             egui_ctx: None,
             visual: TrayVisual {
                 tooltip: "G-Lite - 正在扫描设备...".into(),
