@@ -145,7 +145,9 @@ impl LogiLiteApp {
     }
 
     fn save_ui_config(&mut self) {
-        self.config.device_dpi = AppConfig::load().device_dpi;
+        let latest = AppConfig::load();
+        self.config.device_dpi = latest.device_dpi;
+        self.config.device_rgb = latest.device_rgb;
         self.config.save();
     }
 

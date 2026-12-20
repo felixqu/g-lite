@@ -2,9 +2,12 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
+use crate::hidpp::features::RgbConfig;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
@@ -25,6 +28,9 @@ pub struct AppConfig {
     /// Per-device remembered target DPI (keyed by device name) so sleep/wake & app restart auto-restore it.
     #[serde(default)]
     pub device_dpi: HashMap<String, u16>,
+    /// Per-device remembered RGB lighting config (keyed by device name) so sleep/wake & app restart auto-restore it.
+    #[serde(default)]
+    pub device_rgb: HashMap<String, RgbConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +68,7 @@ impl Default for AppConfig {
             start_minimized_to_tray: true,
             macro_engine_enabled: true,
             device_dpi: HashMap::new(),
+            device_rgb: HashMap::new(),
             macros: vec![
                 MacroRule {
                     name: "快速复制 (F13 -> Ctrl+C)".into(),
@@ -146,28 +153,148 @@ fn to_wide(s: &str) -> Vec<u16> {
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const APP_REG_NAME: &str = "GLite";
 const LEGACY_APP_REG_NAME: &str = "LogiLite";
+const TASK_NAME: &str = "GLite";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn current_user_id() -> Option<String> {
+    let user = std::env::var("USERNAME").ok()?;
+    if user.trim().is_empty() {
+        return None;
+    }
+    if let Ok(domain) = std::env::var("USERDOMAIN") {
+        if !domain.trim().is_empty() {
+            return Some(format!("{}\\{}", domain.trim(), user.trim()));
+        }
+    }
+    Some(user.trim().to_string())
+}
+
+fn query_scheduled_task_xml() -> Option<String> {
+    let out = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", TASK_NAME, "/XML"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    // schtasks /XML may output UTF-16LE or UTF-8 depending on Windows locale
+    if out.stdout.len() >= 2 && out.stdout[0] == 0xFF && out.stdout[1] == 0xFE {
+        let u16s: Vec<u16> = out.stdout[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        Some(String::from_utf16_lossy(&u16s))
+    } else {
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+}
+
+fn create_scheduled_task(exe: &Path) -> Result<(), String> {
+    let user_id = current_user_id().ok_or_else(|| "无法获取当前 Windows 用户名".to_string())?;
+    let exe_str = exe.to_string_lossy();
+    let dir_str = exe
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <Description>G-Lite Logitech HID++ Lightweight Utility</Description>\r\n\
+  </RegistrationInfo>\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+      <UserId>{user}</UserId>\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <UserId>{user}</UserId>\r\n\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>LeastPrivilege</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <IdleSettings>\r\n\
+      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n\
+      <RestartOnIdle>false</RestartOnIdle>\r\n\
+    </IdleSettings>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>false</Hidden>\r\n\
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n\
+    <WakeToRun>false</WakeToRun>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>4</Priority>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{cmd}</Command>\r\n\
+      <Arguments>--minimized</Arguments>\r\n\
+      <WorkingDirectory>{dir}</WorkingDirectory>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n",
+        user = xml_escape(&user_id),
+        cmd = xml_escape(&exe_str),
+        dir = xml_escape(&dir_str),
+    );
+
+    let tmp_xml = std::env::temp_dir().join("glite_autostart_task.xml");
+    fs::write(&tmp_xml, xml.as_bytes()).map_err(|e| e.to_string())?;
+
+    let out = Command::new("schtasks.exe")
+        .args([
+            "/Create",
+            "/TN",
+            TASK_NAME,
+            "/XML",
+            &tmp_xml.to_string_lossy(),
+            "/F",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let _ = fs::remove_file(&tmp_xml);
+
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!(
+            "schtasks 创建失败: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn delete_scheduled_task() {
+    let _ = Command::new("schtasks.exe")
+        .args(["/Delete", "/TN", TASK_NAME, "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
 
 pub fn is_autostart_enabled() -> bool {
-    unsafe {
-        let subkey = to_wide(RUN_SUBKEY);
-        let mut hkey = std::ptr::null_mut();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
-            return false;
-        }
-        let name = to_wide(APP_REG_NAME);
-        let mut reg_type = 0u32;
-        let mut size = 0u32;
-        let exists = RegQueryValueExW(
-            hkey,
-            name.as_ptr(),
-            std::ptr::null_mut(),
-            &mut reg_type,
-            std::ptr::null_mut(),
-            &mut size,
-        ) == 0;
-        RegCloseKey(hkey);
-        exists
+    if query_scheduled_task_xml().is_some() {
+        return true;
     }
+    get_run_value(APP_REG_NAME).is_some()
 }
 
 /// Read a raw Run registry string value by name, if present.
@@ -223,30 +350,36 @@ fn delete_run_value(value_name: &str) {
     }
 }
 
-/// If autostart is enabled (under GLite or legacy LogiLite), ensure the registry points to the current exe path.
+/// If autostart is enabled (via Task Scheduler, Run\GLite, or legacy Run\LogiLite):
+/// - Auto-migrates legacy Run registry autostart to fast Task Scheduler ONLOGON (bypasses Explorer's 10s delay).
+/// - Keeps the executable path in sync whenever g-lite.exe is moved or upgraded.
 pub fn sync_autostart_path_if_enabled() {
-    let legacy = get_run_value(LEGACY_APP_REG_NAME);
-    let existing = get_run_value(APP_REG_NAME);
-
-    if legacy.is_some() {
-        delete_run_value(LEGACY_APP_REG_NAME);
-        let _ = set_autostart(true);
-        return;
-    }
-
-    let Some(existing) = existing else {
-        return;
-    };
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let desired = format!("\"{}\" --minimized", exe.to_string_lossy());
-    if !existing.eq_ignore_ascii_case(&desired) {
+
+    if let Some(xml) = query_scheduled_task_xml() {
+        // Ensure no duplicate Run registry entry remains
+        delete_run_value(APP_REG_NAME);
+        delete_run_value(LEGACY_APP_REG_NAME);
+
+        let expected_tag = format!("<Command>{}</Command>", xml_escape(&exe.to_string_lossy()));
+        if !xml.to_ascii_lowercase().contains(&expected_tag.to_ascii_lowercase()) {
+            let _ = set_autostart(true);
+        }
+        return;
+    }
+
+    let legacy = get_run_value(LEGACY_APP_REG_NAME);
+    let existing = get_run_value(APP_REG_NAME);
+    if legacy.is_some() || existing.is_some() {
+        // Automatically upgrade existing Run entry to fast Task Scheduler ONLOGON (falls back to Run if denied)
+        delete_run_value(LEGACY_APP_REG_NAME);
         let _ = set_autostart(true);
     }
 }
 
-pub fn set_autostart(enable: bool) -> Result<(), String> {
+fn set_run_registry(enable: bool, exe: Option<&Path>) -> Result<(), String> {
     unsafe {
         let subkey = to_wide(RUN_SUBKEY);
         let mut hkey = std::ptr::null_mut();
@@ -263,11 +396,14 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
 
         let name = to_wide(APP_REG_NAME);
         let res = if enable {
-            let exe = std::env::current_exe()
-                .map_err(|e| e.to_string())?
-                .to_string_lossy()
-                .into_owned();
-            let val = format!("\"{}\" --minimized", exe);
+            let exe_path = match exe {
+                Some(p) => p.to_string_lossy().into_owned(),
+                None => std::env::current_exe()
+                    .map_err(|e| e.to_string())?
+                    .to_string_lossy()
+                    .into_owned(),
+            };
+            let val = format!("\"{}\" --minimized", exe_path);
             let wide_val = to_wide(&val);
             RegSetValueExW(
                 hkey,
@@ -291,5 +427,23 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
         } else {
             Err(format!("写入注册表失败 (code {})", res))
         }
+    }
+}
+
+pub fn set_autostart(enable: bool) -> Result<(), String> {
+    if enable {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        // Prefer Task Scheduler ONLOGON (starts immediately at login, bypassing Explorer's 10s StartupDelay)
+        if create_scheduled_task(&exe).is_ok() {
+            delete_run_value(APP_REG_NAME);
+            delete_run_value(LEGACY_APP_REG_NAME);
+            return Ok(());
+        }
+        // Fallback to HKCU\...\Run if Task Scheduler creation is restricted
+        delete_run_value(LEGACY_APP_REG_NAME);
+        set_run_registry(true, Some(&exe))
+    } else {
+        delete_scheduled_task();
+        set_run_registry(false, None)
     }
 }

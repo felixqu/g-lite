@@ -2,6 +2,7 @@
 //! (including G502 X LIGHTSPEED/PLUS and G913/G915 TKL).
 
 use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
 
 use crate::hid_win::HidDevice;
 use crate::hidpp::protocol::{hidpp20_request, HidppError};
@@ -94,7 +95,7 @@ pub struct OnboardInfo {
     pub current_profile: u8, // 1-based
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RgbMode {
     Off,
     Fixed,
@@ -113,7 +114,7 @@ impl RgbMode {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RgbConfig {
     pub mode: RgbMode,
     pub color: [u8; 3],

@@ -1,18 +1,23 @@
 ---
 name: logi-hidpp-dev
 description: >-
-  Logitech HID++ 2.0/4.2 protocol reference and hardware probing runbook for LogiLite
-  (verified on G502 X LIGHTSPEED and G913 TKL). Use when debugging HID++ features,
+  Logitech HID++ 2.0/4.2 protocol reference and hardware probing runbook for G-Lite
+  (verified on G502 X LIGHTSPEED, G913 TKL, and G603). Use when debugging HID++ features,
   adding new Logitech peripheral support, fixing DPI/report-rate/RGB/lighting/onboard-memory/sleep issues,
   or running --probe hardware diagnostics.
 ---
 
-# LogiLite HID++ 2.0 / 4.2 协议与实机调试手册
+# G-Lite HID++ 2.0 / 4.2 协议与实机调试手册
 
 ## 实机硬件探测流程
 1. 编译 Debug 版（`release` 启用了 `windows_subsystem = "windows"` 不会输出控制台日志）。
-2. 运行 `.\target\debug\logi-lite.exe --probe`（Windows 沙箱会屏蔽 USB HID 接口，实机探测需在沙箱外运行）。
+2. 运行 `.\target\debug\g-lite.exe --probe`（Windows 沙箱会屏蔽 USB HID 接口，实机探测需在沙箱外运行）。
 3. 核对输出的 `VID/PID`、协议版本、Feature 列表及读写回环结果。
+
+## HID++ 接口筛选（G603 `PID=0xC539` 实机坑点）
+- 老款 LIGHTSPEED 接收器（如 G603 `0xC539`）同时暴露 3 个 `0xFF00` collection：`col01`（7B, `usage=0x0001`）、`col02`（20B, `usage=0x0002`）、`col03`（32B, `usage=0x0004`）。
+- 必须优先匹配 **`output_report_len == 20 && usage == 0x0002`**，严禁按长度倒序误选 `col03(32B)`（向 32B 通道发送 20B 长报文会被 Windows `WriteFile` 拒绝导致整台鼠标漏检）。
+- G603 核心 Feature 组合：`0x1000 BatteryStatus` + `0x2201 AdjustableDPI`（200~12000, 步进 50）+ `0x8060 ReportRate` + `0x8100 OnboardProfiles`。
 
 ## 已实机验证的关键 Feature 协议
 
@@ -36,7 +41,9 @@ description: >-
 - **`0x8061`（G502 X）**：
   - `f00()` / `f01()` 返回 **16-bit 大端位掩码**（`u16::from_be_bytes([r[0], r[1]])`，如 `0x000F` 表示 125/250/500/1000Hz），切勿只读 `r[0]`。
   - `f02()` 返回当前档位索引（`0=125Hz, 1=250Hz, 2=500Hz, 3=1000Hz, 4=2000Hz, 5=4000Hz, 6=8000Hz`）。
-  - `f03([code])` 设置档位；注意在 G502 X（`MPM 30.01.0019`）无线接收器模式下，`f03([2])` 返回 `OK` 但回读 `f02()` 仍保持 `1000Hz`，务必以回读值为准并向用户如实提示。
+  - `f03([code])` 设置档位；注意在 G502 X（`MPM 30.01.0019`）无线接收器模式下：
+    - 板载模式（`mode=1`）调用 `f03` 直接返回 `InvalidArgument (0x02)`；
+    - 主机模式（`mode=2`）调用 `f03` 虽返回 `OK`，但固件实际仍沿用最近激活的板载 Profile 扇区（通过 `0x8100 f05(sector, 0)` 可读取，第 0 字节为回报率毫秒数，如 Profile #1 = `1` 即 1000Hz，Profile #2 = `2` 即 500Hz）。务必以回读值为准并提示用户可切换板载配置槽位。
 - **`0x8060`（G913 TKL）**：
   - `f01()` 返回间隔毫秒数（`1=1000Hz, 2=500Hz, 4=250Hz, 8=125Hz`）；`f02([ms])` 实时读写生效。
 

@@ -12,8 +12,7 @@ use crate::hidpp::features::{
     self, BatteryInfo, DeviceKind, DpiInfo, OnboardInfo, RgbConfig, RgbMode, FEAT_WIRELESS_STATUS,
 };
 use crate::hidpp::protocol::{REPORT_ID_LONG, REPORT_ID_SHORT};
-use windows_sys::Win32::System::SystemInformation::GetTickCount;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use crate::macro_engine::keyboard_idle_ms;
 
 #[derive(Debug, Clone)]
 pub struct DeviceState {
@@ -62,8 +61,13 @@ struct LiveDevice {
     features: HashMap<u16, u8>,
     state: DeviceState,
     desired_dpi: Option<u16>,
+    desired_rgb: Option<RgbConfig>,
     was_asleep: bool,
     rgb_anim_active: bool,
+    rgb_paused_for_idle: bool,
+    rgb_needs_restore: bool,
+    rgb_last_restore_try: Instant,
+    rgb_confirm_at: Option<Instant>,
     rgb_anim_start: Instant,
     rgb_anim_last_tick: Instant,
 }
@@ -118,10 +122,11 @@ fn worker_loop(
     // Initial scan
     scan_all(&mut live_devices, &snapshot, &on_update);
     let mut last_battery_poll = Instant::now();
+    let mut last_auto_rescan = Instant::now();
 
     loop {
         let has_anim = live_devices.iter().any(|d| d.rgb_anim_active);
-        let wait_ms = if has_anim && system_idle_ms() < 45_000 {
+        let wait_ms = if has_anim && keyboard_idle_ms() < 45_000 {
             40
         } else {
             250
@@ -144,7 +149,27 @@ fn worker_loop(
         //    without sending any RF traffic that would keep the mouse awake!
         poll_wireless_wakeups(&mut live_devices, &snapshot, &on_update);
 
-        // 4. Periodic battery sync + fallback DPI guard every 30s
+        // 4. Auto-retry discovery after Windows boot (when USB receivers / wireless devices wake up late)
+        //    and detect newly plugged-in or newly woken receivers without pinging already-connected ones.
+        let rescan_interval = if live_devices.is_empty() {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(10)
+        };
+        if last_auto_rescan.elapsed() >= rescan_interval {
+            let added = discover_missing_devices(&mut live_devices);
+            last_auto_rescan = Instant::now();
+            if added > 0 {
+                let status = format!(
+                    "已自动发现 {} 台罗技设备（共 {} 台）",
+                    added,
+                    live_devices.len()
+                );
+                publish(&live_devices, &snapshot, false, status, &on_update);
+            }
+        }
+
+        // 5. Periodic battery sync + fallback DPI/RGB guard every 30s
         if last_battery_poll.elapsed() >= Duration::from_secs(30) {
             poll_batteries(&mut live_devices, &snapshot, &on_update);
             last_battery_poll = Instant::now();
@@ -228,10 +253,30 @@ fn scan_all(
     );
 
     live_devices.clear();
+    let _ = discover_missing_devices(live_devices);
+
+    let status = if live_devices.is_empty() {
+        "未发现活跃的罗技 HID++ 设备（后台每 5 秒自动重试检测）".into()
+    } else {
+        format!("已连接 {} 台罗技设备", live_devices.len())
+    };
+    publish(live_devices, snapshot, false, status, on_update);
+}
+
+/// Incrementally discover any Logitech HID++ devices on interfaces that do not yet have
+/// an active entry in `live_devices` (avoids sending RF traffic to already-connected devices).
+fn discover_missing_devices(live_devices: &mut Vec<LiveDevice>) -> usize {
     let raw_ifaces = enumerate_logitech_hidpp();
     let ifaces = pick_preferred_interfaces(raw_ifaces);
+    let mut added = 0usize;
 
     for info in ifaces {
+        if live_devices
+            .iter()
+            .any(|d| d.info.path.eq_ignore_ascii_case(&info.path))
+        {
+            continue;
+        }
         let Ok(hid) = HidDevice::open(info.clone()) else {
             continue;
         };
@@ -314,7 +359,9 @@ fn scan_all(
                 features: sorted_feats,
             };
 
-            let saved_dpi = AppConfig::load().device_dpi.get(&state.name).copied();
+            let app_cfg = AppConfig::load();
+            let saved_dpi = app_cfg.device_dpi.get(&state.name).copied();
+            let saved_rgb = app_cfg.device_rgb.get(&state.name).cloned();
             let now = Instant::now();
             let mut live = LiveDevice {
                 hid: dev_hid,
@@ -323,8 +370,13 @@ fn scan_all(
                 features: feat_map,
                 state,
                 desired_dpi: saved_dpi,
+                desired_rgb: saved_rgb.clone(),
                 was_asleep: false,
                 rgb_anim_active: false,
+                rgb_paused_for_idle: false,
+                rgb_needs_restore: false,
+                rgb_last_restore_try: now - Duration::from_secs(10),
+                rgb_confirm_at: None,
                 rgb_anim_start: now,
                 rgb_anim_last_tick: now,
             };
@@ -346,16 +398,22 @@ fn scan_all(
                 }
             }
 
+            // If user previously saved a target RGB config for this device, auto-restore & arm guard on startup/scan
+            if let Some(target_rgb) = saved_rgb {
+                live.state.rgb_config = target_rgb.clone();
+                if live.state.supports_rgb {
+                    let _ = apply_rgb_robust(&mut live, &target_rgb);
+                    live.rgb_anim_active = features::has_per_key_lighting(&live.features)
+                        && matches!(target_rgb.mode, RgbMode::Breathing | RgbMode::ColorCycle);
+                }
+            }
+
             live_devices.push(live);
+            added += 1;
         }
     }
 
-    let status = if live_devices.is_empty() {
-        "未发现活跃的罗技 HID++ 设备（请确认设备已开机且未被 G HUB 独占）".into()
-    } else {
-        format!("已连接 {} 台罗技设备", live_devices.len())
-    };
-    publish(live_devices, snapshot, false, status, on_update);
+    added
 }
 
 fn is_receiver_pid(pid: u16) -> bool {
@@ -364,22 +422,6 @@ fn is_receiver_pid(pid: u16) -> bool {
         0xC52B | 0xC532 | 0xC534 | 0xC539 | 0xC53A | 0xC53D | 0xC53F | 0xC541 | 0xC545 | 0xC547
             | 0xC548
     )
-}
-
-/// Returns milliseconds since the last keyboard/mouse input anywhere in Windows.
-/// Used to automatically pause RGB animations when idle so wireless keyboards still sleep normally.
-fn system_idle_ms() -> u32 {
-    unsafe {
-        let mut lii = LASTINPUTINFO {
-            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-            dwTime: 0,
-        };
-        if GetLastInputInfo(&mut lii) != 0 {
-            GetTickCount().wrapping_sub(lii.dwTime)
-        } else {
-            0
-        }
-    }
 }
 
 fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> (u8, u8, u8) {
@@ -402,25 +444,97 @@ fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> (u8, u8, u8) {
     )
 }
 
-/// Smooth, sleep-aware software RGB animator for 0x8081 per-key keyboards (G913 TKL / G915):
-/// - Breathing: modulates 0x8040 hardware brightness (1 packet/frame!) along a sine wave.
-/// - ColorCycle: smoothly steps HSV rainbow via 0x8081 every ~160ms.
-/// - Automatically pauses when Windows user idle >= 45s so keyboard battery saver still sleeps normally.
+/// Smooth, keyboard-idle-aware software RGB animator + keypress-wake guard for 0x8081 keyboards (G913 TKL / G915):
+/// - Tracks physical KEYBOARD idle time (independent of mouse movement!) via macro_engine's WH_KEYBOARD_LL hook.
+/// - After >= 20s of no typing, arms `rgb_needs_restore` so the very next keypress re-claims 0x8071 f05,
+///   restores 0x8040 brightness, repaints 0x8081 keys, retries on failure, and performs a 650ms follow-up confirm.
+/// - After >= 45s of no typing, pauses Breathing/ColorCycle packets (after restoring nominal brightness) so the
+///   wireless keyboard still dims and sleeps normally to save battery.
 fn tick_rgb_animations(live_devices: &mut [LiveDevice]) {
-    if system_idle_ms() >= 45_000 {
-        return;
-    }
-
+    let kb_idle = keyboard_idle_ms();
+    let may_have_dimmed = kb_idle >= 20_000;
+    let anim_idle = kb_idle >= 45_000;
     let now = Instant::now();
+
     for d in live_devices.iter_mut() {
-        if !d.rgb_anim_active || !features::has_per_key_lighting(&d.features) {
+        if !features::has_per_key_lighting(&d.features) {
             continue;
         }
-        let cfg = &d.state.rgb_config;
-        let period_ms = (cfg.speed_ms.clamp(1000, 12000)) as f32;
+        let Some(target_rgb) = d.desired_rgb.clone() else {
+            continue;
+        };
+        if target_rgb.mode == RgbMode::Off {
+            d.rgb_paused_for_idle = false;
+            d.rgb_needs_restore = false;
+            d.rgb_confirm_at = None;
+            continue;
+        }
+
+        if may_have_dimmed {
+            d.rgb_needs_restore = true;
+            d.rgb_confirm_at = None;
+        }
+
+        if anim_idle {
+            if !d.rgb_paused_for_idle {
+                d.rgb_paused_for_idle = true;
+                // Before pausing Breathing for idle, restore nominal brightness so it doesn't freeze dim at 3%
+                if target_rgb.mode == RgbMode::Breathing {
+                    let _ = features::set_brightness_percent(
+                        &d.hid,
+                        d.dev_idx,
+                        &d.features,
+                        target_rgb.brightness.clamp(5, 100),
+                    );
+                }
+            }
+            continue;
+        }
+
+        // User just pressed a physical key after >= 20s keyboard idle (or after sleep/error):
+        // re-claim 0x8071 f05 + 0x8040 brightness + 0x8081 per-key framebuffer, retrying on failure!
+        if d.rgb_needs_restore && !may_have_dimmed {
+            if now.duration_since(d.rgb_last_restore_try) < Duration::from_millis(500) {
+                continue;
+            }
+            d.rgb_last_restore_try = now;
+            // Give keyboard firmware a brief moment to finish its LED-wake transition on first keypress
+            thread::sleep(Duration::from_millis(90));
+            if apply_rgb_robust(d, &target_rgb).is_ok() {
+                d.rgb_needs_restore = false;
+                d.rgb_paused_for_idle = false;
+                let done = Instant::now();
+                d.rgb_anim_start = done;
+                d.rgb_anim_last_tick = done;
+                // Schedule one-shot follow-up confirm in case firmware clears 0x8081 right after wake
+                d.rgb_confirm_at = Some(done + Duration::from_millis(650));
+            }
+            continue;
+        }
+
+        // One-shot follow-up confirm repaint 650ms after wake restore
+        if let Some(confirm_at) = d.rgb_confirm_at {
+            if now >= confirm_at {
+                d.rgb_confirm_at = None;
+                if apply_rgb_robust(d, &target_rgb).is_err() {
+                    d.rgb_needs_restore = true;
+                } else {
+                    let done = Instant::now();
+                    d.rgb_anim_start = done;
+                    d.rgb_anim_last_tick = done;
+                }
+                continue;
+            }
+        }
+
+        if !d.rgb_anim_active {
+            continue;
+        }
+
+        let period_ms = (target_rgb.speed_ms.clamp(1000, 12000)) as f32;
         let elapsed_ms = now.duration_since(d.rgb_anim_start).as_millis() as f32;
 
-        match cfg.mode {
+        match target_rgb.mode {
             RgbMode::Breathing => {
                 if now.duration_since(d.rgb_anim_last_tick) < Duration::from_millis(85) {
                     continue;
@@ -429,9 +543,12 @@ fn tick_rgb_animations(live_devices: &mut [LiveDevice]) {
                 let phase = ((elapsed_ms % period_ms) / period_ms) * std::f32::consts::TAU;
                 // Smooth sine curve: 0.0 -> 1.0 -> 0.0
                 let wave = 0.5 - 0.5 * phase.cos();
-                let max_bri = cfg.brightness.clamp(5, 100) as f32;
+                let max_bri = target_rgb.brightness.clamp(5, 100) as f32;
                 let bri = (max_bri * (0.06 + 0.94 * wave)).round().clamp(3.0, 100.0) as u8;
-                let _ = features::set_brightness_percent(&d.hid, d.dev_idx, &d.features, bri);
+                if features::set_brightness_percent(&d.hid, d.dev_idx, &d.features, bri).is_err() {
+                    // Keyboard briefly slept or handle went stale -> arm full restore on next active tick
+                    d.rgb_needs_restore = true;
+                }
             }
             RgbMode::ColorCycle => {
                 if now.duration_since(d.rgb_anim_last_tick) < Duration::from_millis(160) {
@@ -440,13 +557,55 @@ fn tick_rgb_animations(live_devices: &mut [LiveDevice]) {
                 d.rgb_anim_last_tick = now;
                 let hue = ((elapsed_ms % period_ms) / period_ms) * 360.0;
                 let (r, g, b) = hsv_to_rgb(hue, 1.0, 1.0);
-                let _ = features::paint_per_key_solid(&d.hid, d.dev_idx, &d.features, r, g, b, false);
+                if features::paint_per_key_solid(&d.hid, d.dev_idx, &d.features, r, g, b, false)
+                    .is_err()
+                {
+                    d.rgb_needs_restore = true;
+                }
             }
             _ => {
                 d.rgb_anim_active = false;
             }
         }
     }
+}
+
+/// Robustly apply RGB config: ensures Host Mode, reopens stale HID handles on failure, and retries once.
+fn apply_rgb_robust(d: &mut LiveDevice, config: &RgbConfig) -> Result<bool, String> {
+    let mut auto_switched = false;
+    if let Some(ob_live) = features::get_onboard_info(&d.hid, d.dev_idx, &d.features) {
+        d.state.onboard = Some(ob_live);
+    }
+    if d.state
+        .onboard
+        .as_ref()
+        .map_or(false, |ob| ob.is_onboard_mode)
+    {
+        if features::set_onboard_mode(&d.hid, d.dev_idx, &d.features, false).is_ok() {
+            if let Some(ref mut ob) = d.state.onboard {
+                ob.is_onboard_mode = false;
+            }
+            auto_switched = true;
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let mut res = features::apply_rgb_config(&d.hid, d.dev_idx, &d.features, config);
+    if res.is_err() {
+        let _ = d.reopen_hid();
+        thread::sleep(Duration::from_millis(40));
+        if features::set_onboard_mode(&d.hid, d.dev_idx, &d.features, false).is_ok() {
+            if let Some(ref mut ob) = d.state.onboard {
+                ob.is_onboard_mode = false;
+            }
+            auto_switched = true;
+            thread::sleep(Duration::from_millis(60));
+        }
+        res = features::apply_rgb_config(&d.hid, d.dev_idx, &d.features, config);
+    }
+
+    res.map(|()| auto_switched)
+        .map_err(|e| format!("设置 RGB 灯光失败: {}", e))
 }
 
 /// Passively read unsolicited HID++ notifications (zero outgoing RF packets -> never prevents sleep).
@@ -461,9 +620,14 @@ fn poll_wireless_wakeups(
     let mut buf = [0u8; 32];
 
     for d in live_devices.iter_mut() {
-        let Some(target_dpi) = d.desired_dpi else {
+        let has_dpi_guard = d.desired_dpi.is_some();
+        let has_rgb_guard = d
+            .desired_rgb
+            .as_ref()
+            .map_or(false, |r| r.mode != RgbMode::Off);
+        if !has_dpi_guard && !has_rgb_guard {
             continue;
-        };
+        }
         let wireless_idx = d.features.get(&FEAT_WIRELESS_STATUS).copied();
         let read_len = (d.hid.info.input_report_len as usize).clamp(20, buf.len());
 
@@ -495,16 +659,34 @@ fn poll_wireless_wakeups(
 
         if woke_up {
             // Give firmware a brief moment to finish wireless link init
-            thread::sleep(Duration::from_millis(120));
-            if let Ok((actual, _)) = apply_dpi_robust(d, target_dpi, false) {
-                d.was_asleep = false;
-                if let Some(bat) = features::get_battery(&d.hid, d.dev_idx, &d.features) {
-                    d.state.battery = Some(bat);
+            thread::sleep(Duration::from_millis(140));
+            if let Some(target_dpi) = d.desired_dpi {
+                if let Ok((actual, _)) = apply_dpi_robust(d, target_dpi, false) {
+                    d.was_asleep = false;
+                    if let Some(bat) = features::get_battery(&d.hid, d.dev_idx, &d.features) {
+                        d.state.battery = Some(bat);
+                    }
+                    restored_msg = Some(format!(
+                        "{} 休眠唤醒，已自动恢复 {} DPI",
+                        d.state.name, actual
+                    ));
                 }
-                restored_msg = Some(format!(
-                    "{} 休眠唤醒，已自动恢复 {} DPI",
-                    d.state.name, actual
-                ));
+            }
+            if let Some(target_rgb) = d.desired_rgb.clone() {
+                if target_rgb.mode != RgbMode::Off {
+                    if apply_rgb_robust(d, &target_rgb).is_ok() {
+                        d.was_asleep = false;
+                        d.rgb_paused_for_idle = false;
+                        d.rgb_needs_restore = false;
+                        let done = Instant::now();
+                        d.rgb_anim_start = done;
+                        d.rgb_anim_last_tick = done;
+                        d.rgb_confirm_at = Some(done + Duration::from_millis(650));
+                        restored_msg = Some(format!("{} 休眠唤醒，已自动恢复灯光", d.state.name));
+                    } else {
+                        d.rgb_needs_restore = true;
+                    }
+                }
             }
         }
     }
@@ -624,6 +806,33 @@ fn poll_batteries(
                             "{} 已自动同步恢复 {} DPI",
                             d.state.name, actual
                         ));
+                    }
+                }
+            }
+
+            // Fallback RGB recovery if keyboard woke up from sleep or silently zeroed 0x8040 brightness while typing
+            if let Some(target_rgb) = d.desired_rgb.clone() {
+                if target_rgb.mode != RgbMode::Off {
+                    let kb_active = keyboard_idle_ms() < 20_000;
+                    let zeroed_while_active = kb_active
+                        && matches!(target_rgb.mode, RgbMode::Fixed | RgbMode::ColorCycle)
+                        && features::get_brightness_percent(&d.hid, d.dev_idx, &d.features)
+                            == Some(0);
+                    if d.was_asleep || zeroed_while_active {
+                        if kb_active {
+                            if apply_rgb_robust(d, &target_rgb).is_ok() {
+                                d.rgb_paused_for_idle = false;
+                                d.rgb_needs_restore = false;
+                                let done = Instant::now();
+                                d.rgb_anim_start = done;
+                                d.rgb_anim_last_tick = done;
+                                custom_status = Some(format!("{} 已自动恢复灯光效果", d.state.name));
+                            } else {
+                                d.rgb_needs_restore = true;
+                            }
+                        } else {
+                            d.rgb_needs_restore = true;
+                        }
                     }
                 }
             }
@@ -792,41 +1001,8 @@ fn handle_command(
         }
         DeviceCommand::ApplyRgb { device_id, config } => {
             let msg = if let Some(d) = live_devices.iter_mut().find(|d| d.state.id == device_id) {
-                let mut auto_switched = false;
-                if let Some(ob_live) = features::get_onboard_info(&d.hid, d.dev_idx, &d.features) {
-                    d.state.onboard = Some(ob_live);
-                }
-                if d.state
-                    .onboard
-                    .as_ref()
-                    .map_or(false, |ob| ob.is_onboard_mode)
-                {
-                    if features::set_onboard_mode(&d.hid, d.dev_idx, &d.features, false).is_ok() {
-                        if let Some(ref mut ob) = d.state.onboard {
-                            ob.is_onboard_mode = false;
-                        }
-                        auto_switched = true;
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                }
-
-                let mut res =
-                    features::apply_rgb_config(&d.hid, d.dev_idx, &d.features, &config);
-                if res.is_err() {
-                    let _ = d.reopen_hid();
-                    thread::sleep(Duration::from_millis(40));
-                    if features::set_onboard_mode(&d.hid, d.dev_idx, &d.features, false).is_ok() {
-                        if let Some(ref mut ob) = d.state.onboard {
-                            ob.is_onboard_mode = false;
-                        }
-                        auto_switched = true;
-                        thread::sleep(Duration::from_millis(60));
-                    }
-                    res = features::apply_rgb_config(&d.hid, d.dev_idx, &d.features, &config);
-                }
-
-                match res {
-                    Ok(()) => {
+                match apply_rgb_robust(d, &config) {
+                    Ok(auto_switched) => {
                         let hw_bri = features::get_brightness_percent(
                             &d.hid,
                             d.dev_idx,
@@ -835,9 +1011,16 @@ fn handle_command(
                         let is_anim = features::has_per_key_lighting(&d.features)
                             && matches!(config.mode, RgbMode::Breathing | RgbMode::ColorCycle);
                         d.rgb_anim_active = is_anim;
+                        d.rgb_paused_for_idle = false;
+                        d.rgb_needs_restore = false;
+                        d.rgb_confirm_at = None;
                         d.rgb_anim_start = Instant::now();
                         d.rgb_anim_last_tick = Instant::now();
-                        d.state.rgb_config = config;
+                        d.desired_rgb = Some(config.clone());
+                        d.state.rgb_config = config.clone();
+                        let mut cfg = AppConfig::load();
+                        cfg.device_rgb.insert(d.state.name.clone(), config);
+                        cfg.save();
                         if let Some(bri) = hw_bri {
                             if auto_switched {
                                 format!(
@@ -856,7 +1039,7 @@ fn handle_command(
                             format!("{} RGB 灯光已应用", d.state.name)
                         }
                     }
-                    Err(e) => format!("设置 RGB 灯光失败: {}", e),
+                    Err(e) => e,
                 }
             } else {
                 "设备未找到".into()

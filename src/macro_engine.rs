@@ -2,12 +2,13 @@
 //! Uses WH_KEYBOARD_LL + SendInput with LLKHF_INJECTED filtering to avoid recursion.
 
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
 };
@@ -25,8 +26,20 @@ struct EngineState {
 }
 
 static ENGINE: OnceLock<Arc<EngineState>> = OnceLock::new();
+static LAST_KEY_TICK: AtomicU32 = AtomicU32::new(0);
+
+/// Returns milliseconds since the last physical keyboard press (independent of mouse movement).
+/// Used to accurately detect wireless keyboard LED sleep & keypress wakeups.
+pub fn keyboard_idle_ms() -> u32 {
+    let last = LAST_KEY_TICK.load(Ordering::Relaxed);
+    if last == 0 {
+        return 0;
+    }
+    unsafe { GetTickCount().wrapping_sub(last) }
+}
 
 pub fn start_macro_engine(enabled: bool, initial_rules: Vec<MacroRule>) {
+    LAST_KEY_TICK.store(unsafe { GetTickCount() }, Ordering::Relaxed);
     let state = ENGINE.get_or_init(|| {
         Arc::new(EngineState {
             enabled: AtomicBool::new(enabled),
@@ -65,6 +78,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
         // Ignore our own injected keys to prevent infinite loops
         if (kb.flags & LLKHF_INJECTED) == 0 {
+            LAST_KEY_TICK.store(unsafe { GetTickCount() }, Ordering::Relaxed);
             if let Some(state) = ENGINE.get() {
                 if state.enabled.load(Ordering::Relaxed) {
                     let matched_action = {
