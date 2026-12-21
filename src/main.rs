@@ -4,6 +4,7 @@ mod config;
 mod hid_win;
 mod hidpp;
 mod macro_engine;
+mod razer;
 mod tray;
 mod ui;
 

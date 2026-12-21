@@ -1627,9 +1627,14 @@ fn render_device_hero(ui: &mut egui::Ui, dev: &DeviceState) {
                             .color(TEXT_PRIMARY),
                     );
                     ui.horizontal(|ui| {
+                        let proto_label = if dev.protocol_version.0 == 0 {
+                            "Razer HID".to_string()
+                        } else {
+                            format!("HID++ {}.{}", dev.protocol_version.0, dev.protocol_version.1)
+                        };
                         pill_badge(
                             ui,
-                            &format!("HID++ {}.{}", dev.protocol_version.0, dev.protocol_version.1),
+                            &proto_label,
                             BG_ELEVATED,
                             TEXT_SECONDARY,
                         );

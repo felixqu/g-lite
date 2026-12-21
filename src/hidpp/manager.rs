@@ -7,12 +7,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::AppConfig;
-use crate::hid_win::{enumerate_logitech_hidpp, HidDevice, HidDeviceInfo};
+use crate::hid_win::{enumerate_logitech_hidpp, enumerate_razer_hid, HidDevice, HidDeviceInfo};
 use crate::hidpp::features::{
     self, BatteryInfo, DeviceKind, DpiInfo, OnboardInfo, RgbConfig, RgbMode, FEAT_WIRELESS_STATUS,
 };
 use crate::hidpp::protocol::{REPORT_ID_LONG, REPORT_ID_SHORT};
 use crate::macro_engine::keyboard_idle_ms;
+use crate::razer;
 
 #[derive(Debug, Clone)]
 pub struct DeviceState {
@@ -54,7 +55,14 @@ pub enum DeviceCommand {
     ApplyRgb { device_id: String, config: RgbConfig },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceBackend {
+    LogitechHidpp,
+    Razer { tx_id: u8 },
+}
+
 struct LiveDevice {
+    backend: DeviceBackend,
     hid: HidDevice,
     info: HidDeviceInfo,
     dev_idx: u8,
@@ -75,7 +83,11 @@ struct LiveDevice {
 impl LiveDevice {
     /// Reopen the underlying Windows HID handle (recovers from USB suspend / receiver sleep / stale buffers).
     fn reopen_hid(&mut self) -> bool {
-        if let Ok(fresh) = HidDevice::open(self.info.clone()) {
+        let res = match self.backend {
+            DeviceBackend::LogitechHidpp => HidDevice::open(self.info.clone()),
+            DeviceBackend::Razer { .. } => HidDevice::open_feature_only(self.info.clone()),
+        };
+        if let Ok(fresh) = res {
             self.hid = fresh;
             true
         } else {
@@ -364,6 +376,7 @@ fn discover_missing_devices(live_devices: &mut Vec<LiveDevice>) -> usize {
             let saved_rgb = app_cfg.device_rgb.get(&state.name).cloned();
             let now = Instant::now();
             let mut live = LiveDevice {
+                backend: DeviceBackend::LogitechHidpp,
                 hid: dev_hid,
                 info: info.clone(),
                 dev_idx,
@@ -411,6 +424,101 @@ fn discover_missing_devices(live_devices: &mut Vec<LiveDevice>) -> usize {
             live_devices.push(live);
             added += 1;
         }
+    }
+
+    // Also discover Razer HID mice (VID=0x1532, 90-byte Feature Report protocol)
+    for info in enumerate_razer_hid() {
+        if live_devices
+            .iter()
+            .any(|d| d.info.path.eq_ignore_ascii_case(&info.path))
+        {
+            continue;
+        }
+        let Ok(dev_hid) = HidDevice::open_feature_only(info.clone()) else {
+            continue;
+        };
+        let Some(tx_id) = razer::probe_transaction_id(&dev_hid) else {
+            continue;
+        };
+
+        let name = if !info.product_string.is_empty() {
+            info.product_string.clone()
+        } else if let Some(known) = razer::model_name_for_pid(info.product_id) {
+            known.to_string()
+        } else {
+            format!("Razer Mouse 0x{:04X}", info.product_id)
+        };
+        let firmware = razer::get_firmware_version(&dev_hid, tx_id);
+        if live_devices
+            .iter()
+            .any(|d| d.state.name == name && d.state.firmware == firmware)
+        {
+            continue;
+        }
+
+        let battery = razer::get_battery(&dev_hid, tx_id);
+        let dpi = razer::get_dpi_info(&dev_hid, tx_id, info.product_id);
+        let (report_rate_hz, supported_report_rates) =
+            match razer::get_polling_rate_hz(&dev_hid, tx_id) {
+                Some((hz, sup)) => (Some(hz), sup),
+                None => (None, Vec::new()),
+            };
+
+        let id = format!("RAZER:{:04X}:{}", info.product_id, info.path);
+        let state = DeviceState {
+            id,
+            path: info.path.clone(),
+            pid: info.product_id,
+            dev_idx: 0,
+            protocol_version: (0, 0), // 0.0 renders as "Razer HID" in UI
+            name,
+            kind: DeviceKind::Mouse,
+            firmware,
+            battery,
+            dpi,
+            report_rate_hz,
+            supported_report_rates,
+            onboard: None,
+            supports_rgb: false,
+            rgb_config: RgbConfig::default(),
+            features: BTreeMap::new(),
+        };
+
+        let app_cfg = AppConfig::load();
+        let saved_dpi = app_cfg.device_dpi.get(&state.name).copied();
+        let now = Instant::now();
+        let mut live = LiveDevice {
+            backend: DeviceBackend::Razer { tx_id },
+            hid: dev_hid,
+            info: info.clone(),
+            dev_idx: 0,
+            features: HashMap::new(),
+            state,
+            desired_dpi: saved_dpi,
+            desired_rgb: None,
+            was_asleep: false,
+            rgb_anim_active: false,
+            rgb_paused_for_idle: false,
+            rgb_needs_restore: false,
+            rgb_last_restore_try: now - Duration::from_secs(10),
+            rgb_confirm_at: None,
+            rgb_anim_start: now,
+            rgb_anim_last_tick: now,
+        };
+
+        if let Some(target_dpi) = saved_dpi {
+            let needs_restore = live
+                .state
+                .dpi
+                .as_ref()
+                .map_or(false, |d| d.current_dpi != target_dpi);
+            if needs_restore {
+                let _ = apply_dpi_robust(&mut live, target_dpi, false);
+            }
+        }
+
+        live_devices.push(live);
+        added += 1;
     }
 
     added
@@ -620,6 +728,9 @@ fn poll_wireless_wakeups(
     let mut buf = [0u8; 32];
 
     for d in live_devices.iter_mut() {
+        if !matches!(d.backend, DeviceBackend::LogitechHidpp) {
+            continue;
+        }
         let has_dpi_guard = d.desired_dpi.is_some();
         let has_rgb_guard = d
             .desired_rgb
@@ -703,6 +814,39 @@ fn apply_dpi_robust(
     dpi: u16,
     persist_config: bool,
 ) -> Result<(u16, bool), String> {
+    if let DeviceBackend::Razer { tx_id } = d.backend {
+        let mut res = razer::set_dpi(&d.hid, tx_id, dpi);
+        if res.is_err() {
+            let _ = d.reopen_hid();
+            thread::sleep(Duration::from_millis(40));
+            res = razer::set_dpi(&d.hid, tx_id, dpi);
+        }
+        return match res {
+            Ok(()) => {
+                let actual = if let Some(fresh) =
+                    razer::get_dpi_info(&d.hid, tx_id, d.info.product_id)
+                {
+                    let v = fresh.current_dpi;
+                    d.state.dpi = Some(fresh);
+                    v
+                } else {
+                    if let Some(ref mut info) = d.state.dpi {
+                        info.current_dpi = dpi;
+                    }
+                    dpi
+                };
+                d.desired_dpi = Some(actual);
+                if persist_config {
+                    let mut cfg = AppConfig::load();
+                    cfg.device_dpi.insert(d.state.name.clone(), actual);
+                    cfg.save();
+                }
+                Ok((actual, false))
+            }
+            Err(e) => Err(format!("设置 DPI 失败: {}", e)),
+        };
+    }
+
     let mut auto_switched = false;
 
     // 1. Check live onboard mode if available (don't trust stale cached flag after sleep!)
@@ -780,6 +924,31 @@ fn poll_batteries(
     let mut custom_status: Option<String> = None;
 
     for d in live_devices.iter_mut() {
+        if let DeviceBackend::Razer { tx_id } = d.backend {
+            if let Some(bat) = razer::get_battery(&d.hid, tx_id) {
+                d.state.battery = Some(bat);
+                changed = true;
+                if let Some(target_dpi) = d.desired_dpi {
+                    if let Some(live_dpi) = razer::get_dpi_info(&d.hid, tx_id, d.info.product_id) {
+                        let reverted = live_dpi.current_dpi != target_dpi;
+                        d.state.dpi = Some(live_dpi);
+                        if d.was_asleep || reverted {
+                            if let Ok((actual, _)) = apply_dpi_robust(d, target_dpi, false) {
+                                custom_status = Some(format!(
+                                    "{} 已自动同步恢复 {} DPI",
+                                    d.state.name, actual
+                                ));
+                            }
+                        }
+                    }
+                }
+                d.was_asleep = false;
+            } else {
+                d.was_asleep = true;
+            }
+            continue;
+        }
+
         if let Some(bat) = features::get_battery(&d.hid, d.dev_idx, &d.features) {
             d.state.battery = Some(bat);
             changed = true;
@@ -879,67 +1048,98 @@ fn handle_command(
         }
         DeviceCommand::SetReportRate { device_id, hz } => {
             let msg = if let Some(d) = live_devices.iter_mut().find(|d| d.state.id == device_id) {
-                let mut auto_switched = false;
-                if let Some(ob_live) = features::get_onboard_info(&d.hid, d.dev_idx, &d.features) {
-                    d.state.onboard = Some(ob_live);
-                }
-                if d.state
-                    .onboard
-                    .as_ref()
-                    .map_or(false, |ob| ob.is_onboard_mode)
-                {
-                    if features::set_onboard_mode(&d.hid, d.dev_idx, &d.features, false).is_ok() {
-                        if let Some(ref mut ob) = d.state.onboard {
-                            ob.is_onboard_mode = false;
-                        }
-                        auto_switched = true;
-                        thread::sleep(Duration::from_millis(50));
+                if let DeviceBackend::Razer { tx_id } = d.backend {
+                    let mut res = razer::set_polling_rate_hz(&d.hid, tx_id, hz);
+                    if res.is_err() {
+                        let _ = d.reopen_hid();
+                        thread::sleep(Duration::from_millis(40));
+                        res = razer::set_polling_rate_hz(&d.hid, tx_id, hz);
                     }
-                }
-
-                let mut res = features::set_report_rate_hz(&d.hid, d.dev_idx, &d.features, hz);
-                if res.is_err() {
-                    let _ = d.reopen_hid();
-                    thread::sleep(Duration::from_millis(40));
-                    if features::set_onboard_mode(&d.hid, d.dev_idx, &d.features, false).is_ok() {
-                        if let Some(ref mut ob) = d.state.onboard {
-                            ob.is_onboard_mode = false;
+                    match res {
+                        Ok(()) => {
+                            thread::sleep(Duration::from_millis(80));
+                            if let Some((actual_hz, sup)) =
+                                razer::get_polling_rate_hz(&d.hid, tx_id)
+                            {
+                                d.state.report_rate_hz = Some(actual_hz);
+                                d.state.supported_report_rates = sup;
+                                format!("{} 回报率已设为 {} Hz", d.state.name, actual_hz)
+                            } else {
+                                d.state.report_rate_hz = Some(hz);
+                                format!("{} 回报率已设为 {} Hz", d.state.name, hz)
+                            }
                         }
-                        auto_switched = true;
-                        thread::sleep(Duration::from_millis(60));
+                        Err(e) => format!("设置回报率失败: {}", e),
                     }
-                    res = features::set_report_rate_hz(&d.hid, d.dev_idx, &d.features, hz);
-                }
-
-                match res {
-                    Ok(()) => {
-                        thread::sleep(Duration::from_millis(120));
-                        if let Some((actual_hz, sup)) =
-                            features::get_report_rate_hz(&d.hid, d.dev_idx, &d.features)
+                } else {
+                    let mut auto_switched = false;
+                    if let Some(ob_live) =
+                        features::get_onboard_info(&d.hid, d.dev_idx, &d.features)
+                    {
+                        d.state.onboard = Some(ob_live);
+                    }
+                    if d.state
+                        .onboard
+                        .as_ref()
+                        .map_or(false, |ob| ob.is_onboard_mode)
+                    {
+                        if features::set_onboard_mode(&d.hid, d.dev_idx, &d.features, false)
+                            .is_ok()
                         {
-                            d.state.report_rate_hz = Some(actual_hz);
-                            d.state.supported_report_rates = sup;
-                            if actual_hz == hz {
-                                if auto_switched {
+                            if let Some(ref mut ob) = d.state.onboard {
+                                ob.is_onboard_mode = false;
+                            }
+                            auto_switched = true;
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+
+                    let mut res = features::set_report_rate_hz(&d.hid, d.dev_idx, &d.features, hz);
+                    if res.is_err() {
+                        let _ = d.reopen_hid();
+                        thread::sleep(Duration::from_millis(40));
+                        if features::set_onboard_mode(&d.hid, d.dev_idx, &d.features, false)
+                            .is_ok()
+                        {
+                            if let Some(ref mut ob) = d.state.onboard {
+                                ob.is_onboard_mode = false;
+                            }
+                            auto_switched = true;
+                            thread::sleep(Duration::from_millis(60));
+                        }
+                        res = features::set_report_rate_hz(&d.hid, d.dev_idx, &d.features, hz);
+                    }
+
+                    match res {
+                        Ok(()) => {
+                            thread::sleep(Duration::from_millis(120));
+                            if let Some((actual_hz, sup)) =
+                                features::get_report_rate_hz(&d.hid, d.dev_idx, &d.features)
+                            {
+                                d.state.report_rate_hz = Some(actual_hz);
+                                d.state.supported_report_rates = sup;
+                                if actual_hz == hz {
+                                    if auto_switched {
+                                        format!(
+                                            "{} 已自动切至主机模式，回报率设为 {} Hz",
+                                            d.state.name, actual_hz
+                                        )
+                                    } else {
+                                        format!("{} 回报率已设为 {} Hz", d.state.name, actual_hz)
+                                    }
+                                } else {
                                     format!(
-                                        "{} 已自动切至主机模式，回报率设为 {} Hz",
+                                        "{} 固件保持 {} Hz（可在「板载内存」页切换至对应回报率的配置槽位，如 Profile #1）",
                                         d.state.name, actual_hz
                                     )
-                                } else {
-                                    format!("{} 回报率已设为 {} Hz", d.state.name, actual_hz)
                                 }
                             } else {
-                                format!(
-                                    "{} 固件保持 {} Hz（可在「板载内存」页切换至对应回报率的配置槽位，如 Profile #1）",
-                                    d.state.name, actual_hz
-                                )
+                                d.state.report_rate_hz = Some(hz);
+                                format!("{} 回报率已设为 {} Hz", d.state.name, hz)
                             }
-                        } else {
-                            d.state.report_rate_hz = Some(hz);
-                            format!("{} 回报率已设为 {} Hz", d.state.name, hz)
                         }
+                        Err(e) => format!("设置回报率失败: {}", e),
                     }
-                    Err(e) => format!("设置回报率失败: {}", e),
                 }
             } else {
                 "设备未找到".into()

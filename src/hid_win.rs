@@ -12,8 +12,9 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
 };
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-    HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetHidGuid, HidD_GetPreparsedData,
-    HidD_GetProductString, HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS, PHIDP_PREPARSED_DATA,
+    HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid,
+    HidD_GetPreparsedData, HidD_GetProductString, HidD_SetFeature, HidP_GetCaps, HIDD_ATTRIBUTES,
+    HIDP_CAPS, PHIDP_PREPARSED_DATA,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE,
@@ -27,6 +28,7 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 pub const LOGITECH_VID: u16 = 0x046D;
+pub const RAZER_VID: u16 = 0x1532;
 pub const HIDPP_USAGE_PAGE: u16 = 0xFF00;
 
 #[derive(Debug, Clone)]
@@ -40,6 +42,7 @@ pub struct HidDeviceInfo {
     pub usage: u16,
     pub input_report_len: u16,
     pub output_report_len: u16,
+    pub feature_report_len: u16,
     pub product_string: String,
 }
 
@@ -63,6 +66,22 @@ impl Drop for HidDevice {
 
 /// Enumerate all present Logitech HID++ vendor-defined interfaces (UsagePage == 0xFF00).
 pub fn enumerate_logitech_hidpp() -> Vec<HidDeviceInfo> {
+    enumerate_hid_filtered("vid_046d", |info| {
+        info.vendor_id == LOGITECH_VID && info.usage_page == HIDPP_USAGE_PAGE
+    })
+}
+
+/// Enumerate all present Razer HID interfaces that expose the 90-byte Feature Report channel (>= 91 bytes with Report ID).
+pub fn enumerate_razer_hid() -> Vec<HidDeviceInfo> {
+    enumerate_hid_filtered("vid_1532", |info| {
+        info.vendor_id == RAZER_VID && info.feature_report_len >= 91
+    })
+}
+
+fn enumerate_hid_filtered<F>(vid_substr: &str, filter: F) -> Vec<HidDeviceInfo>
+where
+    F: Fn(&HidDeviceInfo) -> bool,
+{
     let mut results = Vec::new();
     unsafe {
         let mut hid_guid = std::mem::zeroed();
@@ -139,12 +158,12 @@ pub fn enumerate_logitech_hidpp() -> Vec<HidDeviceInfo> {
             let path = OsString::from_wide(slice).to_string_lossy().into_owned();
 
             // Quick filter by VID in path to avoid opening unrelated HID devices
-            if !path.to_ascii_lowercase().contains("vid_046d") {
+            if !path.to_ascii_lowercase().contains(vid_substr) {
                 continue;
             }
 
             if let Some(info) = probe_device_info(&path) {
-                if info.vendor_id == LOGITECH_VID && info.usage_page == HIDPP_USAGE_PAGE {
+                if filter(&info) {
                     results.push(info);
                 }
             }
@@ -229,6 +248,7 @@ fn probe_device_info(path: &str) -> Option<HidDeviceInfo> {
             usage: caps.Usage,
             input_report_len: caps.InputReportByteLength,
             output_report_len: caps.OutputReportByteLength,
+            feature_report_len: caps.FeatureReportByteLength,
             product_string,
         })
     }
@@ -252,6 +272,48 @@ impl HidDevice {
                 return Err(format!("打开 HID 设备失败 (Win32 error {})", err));
             }
             Ok(Self { handle, info })
+        }
+    }
+
+    /// Open a HID device with 0 access (feature-report only), allowing HidD_SetFeature / HidD_GetFeature
+    /// even on Windows-protected mouse/keyboard top-level collections (used by Razer mice).
+    pub fn open_feature_only(info: HidDeviceInfo) -> Result<Self, String> {
+        unsafe {
+            let wide = to_wide_null(&info.path);
+            let handle = CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                let err = GetLastError();
+                return Err(format!("打开 HID Feature 通道失败 (Win32 error {})", err));
+            }
+            Ok(Self { handle, info })
+        }
+    }
+
+    pub fn set_feature(&self, data: &[u8]) -> Result<(), String> {
+        unsafe {
+            if HidD_SetFeature(self.handle, data.as_ptr() as *const _, data.len() as u32) == 0 {
+                let err = GetLastError();
+                return Err(format!("HidD_SetFeature 失败 (error {})", err));
+            }
+            Ok(())
+        }
+    }
+
+    pub fn get_feature(&self, buf: &mut [u8]) -> Result<(), String> {
+        unsafe {
+            if HidD_GetFeature(self.handle, buf.as_mut_ptr() as *mut _, buf.len() as u32) == 0 {
+                let err = GetLastError();
+                return Err(format!("HidD_GetFeature 失败 (error {})", err));
+            }
+            Ok(())
         }
     }
 
