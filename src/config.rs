@@ -31,6 +31,71 @@ pub struct AppConfig {
     /// Per-device remembered RGB lighting config (keyed by device name) so sleep/wake & app restart auto-restore it.
     #[serde(default)]
     pub device_rgb: HashMap<String, RgbConfig>,
+    /// Built-in LAN software KVM (G-Flow) settings.
+    #[serde(default)]
+    pub flow: FlowConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FlowRole {
+    Disabled,
+    Host,
+    Client,
+}
+
+impl Default for FlowRole {
+    fn default() -> Self {
+        Self::Disabled
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FlowEdge {
+    Left,
+    Right,
+}
+
+impl Default for FlowEdge {
+    fn default() -> Self {
+        Self::Right
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowConfig {
+    #[serde(default)]
+    pub role: FlowRole,
+    #[serde(default)]
+    pub edge: FlowEdge,
+    #[serde(default = "default_flow_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub peer_ip: String,
+    #[serde(default = "default_flow_pin")]
+    pub pin: String,
+    #[serde(default = "default_true")]
+    pub sync_clipboard: bool,
+}
+
+fn default_flow_port() -> u16 {
+    24800
+}
+
+fn default_flow_pin() -> String {
+    "glite".into()
+}
+
+impl Default for FlowConfig {
+    fn default() -> Self {
+        Self {
+            role: FlowRole::Disabled,
+            edge: FlowEdge::Right,
+            port: default_flow_port(),
+            peer_ip: String::new(),
+            pin: default_flow_pin(),
+            sync_clipboard: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +134,7 @@ impl Default for AppConfig {
             macro_engine_enabled: true,
             device_dpi: HashMap::new(),
             device_rgb: HashMap::new(),
+            flow: FlowConfig::default(),
             macros: vec![
                 MacroRule {
                     name: "快速复制 (F13 -> Ctrl+C)".into(),

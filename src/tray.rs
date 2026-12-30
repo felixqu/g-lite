@@ -1,6 +1,7 @@
 //! Pure-Rust Windows native system tray icon with dynamic battery icon,
 //! reliable Win32 show/restore from hidden state, and guaranteed clean exit.
 
+use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,10 +11,16 @@ use std::thread;
 use std::time::Duration;
 
 use eframe::egui;
+use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
     DIB_RGB_COLORS, HBITMAP,
+};
+use windows_sys::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
@@ -47,6 +54,7 @@ const MENU_QUIT: usize = 1003;
 static FORCE_QUIT: AtomicBool = AtomicBool::new(false);
 static HIDDEN_TO_TRAY: AtomicBool = AtomicBool::new(false);
 static NEEDS_CENTER_ON_FIRST_SHOW: AtomicBool = AtomicBool::new(false);
+static DWM_APPLIED: AtomicBool = AtomicBool::new(false);
 
 pub fn is_force_quit() -> bool {
     FORCE_QUIT.load(Ordering::SeqCst)
@@ -92,6 +100,12 @@ impl TrayHandle {
             g.egui_ctx = Some(ctx);
             if g.main_hwnd == 0 {
                 g.main_hwnd = find_main_hwnd();
+                if g.main_hwnd != 0 {
+                    unsafe {
+                        apply_win11_fluent_frame(g.main_hwnd as HWND);
+                    }
+                    DWM_APPLIED.store(true, Ordering::SeqCst);
+                }
             }
         }
     }
@@ -102,6 +116,12 @@ impl TrayHandle {
             let mut g = shared.lock().unwrap();
             if g.main_hwnd == 0 || unsafe { IsWindow(g.main_hwnd as HWND) == 0 } {
                 g.main_hwnd = find_main_hwnd();
+                DWM_APPLIED.store(false, Ordering::SeqCst);
+            }
+            if g.main_hwnd != 0 && !DWM_APPLIED.swap(true, Ordering::SeqCst) {
+                unsafe {
+                    apply_win11_fluent_frame(g.main_hwnd as HWND);
+                }
             }
         }
     }
@@ -159,6 +179,7 @@ impl TrayHandle {
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
                     ShowWindow(h, SW_SHOWNOACTIVATE);
+                    set_taskbar_visible(h, false);
                     trim_working_set();
                 }
                 return true;
@@ -227,6 +248,113 @@ fn trim_working_set() {
     }
 }
 
+/// Apply native Windows 11 DWM dark title bar, rounded corners, and seamless #202020 caption/border colors.
+unsafe fn apply_win11_fluent_frame(hwnd: HWND) {
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+
+    let dark: u32 = 1;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &dark as *const u32 as *const c_void,
+        size_of::<u32>() as u32,
+    );
+
+    let corner_round: u32 = 2; // DWMWCP_ROUND
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &corner_round as *const u32 as *const c_void,
+        size_of::<u32>() as u32,
+    );
+
+    let caption_color: u32 = 0x0020_2020; // COLORREF BGR for #202020
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_CAPTION_COLOR,
+        &caption_color as *const u32 as *const c_void,
+        size_of::<u32>() as u32,
+    );
+
+    let border_color: u32 = 0x003D_3D3D; // COLORREF BGR for #3D3D3D
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        &border_color as *const u32 as *const c_void,
+        size_of::<u32>() as u32,
+    );
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct ITaskbarListVtbl {
+    query_interface:
+        unsafe extern "system" fn(*mut ITaskbarList, *const GUID, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut ITaskbarList) -> u32,
+    release: unsafe extern "system" fn(*mut ITaskbarList) -> u32,
+    hr_init: unsafe extern "system" fn(*mut ITaskbarList) -> i32,
+    add_tab: unsafe extern "system" fn(*mut ITaskbarList, HWND) -> i32,
+    delete_tab: unsafe extern "system" fn(*mut ITaskbarList, HWND) -> i32,
+    activate_tab: unsafe extern "system" fn(*mut ITaskbarList, HWND) -> i32,
+    set_active_alt: unsafe extern "system" fn(*mut ITaskbarList, HWND) -> i32,
+}
+
+#[repr(C)]
+struct ITaskbarList {
+    lp_vtbl: *const ITaskbarListVtbl,
+}
+
+const CLSID_TASKBAR_LIST: GUID = GUID {
+    data1: 0x56fdf344,
+    data2: 0xfd6d,
+    data3: 0x11d0,
+    data4: [0x95, 0x8a, 0x00, 0x60, 0x97, 0xc9, 0xa0, 0x90],
+};
+
+const IID_ITASKBAR_LIST: GUID = GUID {
+    data1: 0x56fdf342,
+    data2: 0xfd6d,
+    data3: 0x11d0,
+    data4: [0x95, 0x8a, 0x00, 0x60, 0x97, 0xc9, 0xa0, 0x90],
+};
+
+/// Explicitly add or remove the window button in the Windows taskbar via ITaskbarList.
+/// Required because winit's `with_taskbar(false)` calls ITaskbarList::DeleteTab at startup,
+/// which WS_EX_APPWINDOW alone cannot undo when restoring from the system tray.
+unsafe fn set_taskbar_visible(hwnd: HWND, visible: bool) {
+    let hr_init = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+    let need_uninit = hr_init == 0 || hr_init == 1; // S_OK or S_FALSE
+
+    let mut raw: *mut c_void = null_mut();
+    let hr = CoCreateInstance(
+        &CLSID_TASKBAR_LIST,
+        null_mut(),
+        CLSCTX_INPROC_SERVER,
+        &IID_ITASKBAR_LIST,
+        &mut raw,
+    );
+    if hr >= 0 && !raw.is_null() {
+        let tbl = raw as *mut ITaskbarList;
+        let vtbl = &*(*tbl).lp_vtbl;
+        if (vtbl.hr_init)(tbl) >= 0 {
+            if visible {
+                (vtbl.add_tab)(tbl, hwnd);
+                (vtbl.activate_tab)(tbl, hwnd);
+            } else {
+                (vtbl.delete_tab)(tbl, hwnd);
+            }
+        }
+        (vtbl.release)(tbl);
+    }
+
+    if need_uninit {
+        CoUninitialize();
+    }
+}
+
 fn find_main_hwnd() -> isize {
     let title: Vec<u16> = format!("{}\0", MAIN_WINDOW_TITLE).encode_utf16().collect();
     unsafe { FindWindowW(null(), title.as_ptr()) as isize }
@@ -283,6 +411,9 @@ fn restore_main_window_now() {
             } else {
                 ShowWindow(hwnd, SW_SHOW);
             }
+            set_taskbar_visible(hwnd, true);
+            apply_win11_fluent_frame(hwnd);
+            DWM_APPLIED.store(true, Ordering::SeqCst);
             SetForegroundWindow(hwnd);
         }
     }

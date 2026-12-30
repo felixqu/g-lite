@@ -1,10 +1,11 @@
 ---
 name: logi-hidpp-dev
 description: >-
-  Logitech HID++ 2.0/4.2 protocol reference and hardware probing runbook for G-Lite
-  (verified on G502 X LIGHTSPEED, G913 TKL, and G603). Use when debugging HID++ features,
-  adding new Logitech peripheral support, fixing DPI/report-rate/RGB/lighting/onboard-memory/sleep issues,
-  or running --probe hardware diagnostics.
+  Logitech HID++ 2.0/4.2 and Razer 90-byte HID Feature Report protocol reference and hardware
+  probing runbook for G-Lite (verified on G502 X LIGHTSPEED, G913 TKL, G603, and Razer Basilisk X
+  HyperSpeed). Use when debugging HID++/Razer protocols, adding new Logitech or Razer peripheral
+  support, fixing DPI/report-rate/RGB/lighting/onboard-memory/sleep issues, or running --probe
+  hardware diagnostics.
 ---
 
 # G-Lite HID++ 2.0 / 4.2 协议与实机调试手册
@@ -59,4 +60,17 @@ description: >-
   - `f01([k0,r,g,b, k1,r,g,b, k2,r,g,b, k3,r,g,b])` 每包设置 4 个按键，覆盖范围：主键区 `0x01..=0x65`、媒体/功能键 `0xB0..=0xBF`、Logo/状态灯 `0xD0..=0xD7`、修饰键 `0xE0..=0xE7`；最后调用 **`f07([])`** 提交帧缓存。
   - **呼吸灯效**：先 `0x8081` 铺底色，再用 `0x8040 f02` 单包正弦波调节硬件亮度（极低无线开销）。
   - **光谱循环**：按 HSV 色环定时通过 `0x8081` 刷新全键颜色。
-  - **防阻碍休眠**：软件动画必须结合 Win32 `GetLastInputInfo`，系统无操作超过 45 秒自动暂停发包，确保无线键盘正常省电熄灯与休眠。
+  - **纯键盘空闲追踪与按键唤醒恢复（核心坑点）**：
+    - 严禁使用 `GetLastInputInfo()`（鼠标移动会重置计时，导致只动鼠标不打字时键盘熄灯后永不触发恢复，或先动鼠标在键盘未醒时提前丢弃恢复请求）。
+    - 必须使用 `macro_engine::keyboard_idle_ms()`（基于 `WH_KEYBOARD_LL` 物理按键时间戳）：无打字 ≥20s 置 `rgb_needs_restore`，≥45s 暂停动画（呼吸灯先恢复标称 `0x8040` 亮度避免卡死在 `3%`）；下次按键延时 90ms 重申 `0x8071 f05` + `0x8040` + `0x8081`，失败每 500ms 自动重试，成功后 650ms 补发一次二次确认重绘；并将 `device_rgb` 持久化到 `config.json`。
+
+## Razer 90 字节 HID Feature Report 协议（实机验证：Razer Basilisk X HyperSpeed `VID_1532 / PID_0083`）
+- **Windows 零权限通道**：筛选 `VID_1532` 且 `feature_report_len >= 91` 的接口（如 `UP=0x0001, U=0x0002` 鼠标 TLC），通过 `HidDevice::open_feature_only`（`dwDesiredAccess = 0`）打开，调用 `HidD_SetFeature` + 延时 `20ms` + `HidD_GetFeature`（遇 `status=0x01 Busy` 延时 `25ms` 重试），无需雷云 Synapse、管理员权限或 WinUSB/Zadig。
+- **91 字节 Windows 报文格式**：
+  - `buf[0] = 0x00`（Report ID）、`buf[1] = status`（请求 `0x00`，成功 `0x02`，忙 `0x01`）、`buf[2] = tx_id`、`buf[3..5] = remaining_packets(0)`、`buf[5] = protocol_type(0)`、`buf[6] = data_size`、`buf[7] = cmd_class`、`buf[8] = cmd_id`、`buf[9..89] = args`、`buf[89] = XOR(buf[3..89])`、`buf[90] = 0x00`。
+- **`tx_id` 自动探测顺序**：`0x1F`（Basilisk X HyperSpeed / 新一代 HyperSpeed）→ `0x3F` → `0xFF`，以固件版本查询（`class=0x00, id=0x81, len=0x02`）作为握手探测。
+- **实机验证命令表**：
+  - 固件版本：`class=0x00, id=0x81, len=0x02` → `v{r[9]}.{r[10]}`
+  - 电量 / 充电：`class=0x07, id=0x80, len=0x02` → `pct = (r[10]*100 + 127) / 255`；`class=0x07, id=0x84, len=0x02` → `r[10] == 1` 为充电中
+  - DPI 读写：`class=0x04, id=0x85`（读）/ `0x05`（写），`len=0x07`，`args[0] = 0x01`（`VARSTORE` 优先，失败回退 `0x00 NOSTORE`），`dpi_x/y` 大端 16 位（`r[10..12]`）
+  - 回报率读写：`class=0x00, id=0x85`（读）/ `0x05`（写），`len=0x01`，`r[9]`：`0x01=1000Hz`、`0x02=500Hz`、`0x04=250Hz`、`0x08=125Hz`

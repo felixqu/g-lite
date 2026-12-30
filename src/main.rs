@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod flow;
 mod hid_win;
 mod hidpp;
 mod macro_engine;
@@ -12,6 +13,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 
 use config::AppConfig;
+use flow::start_flow_manager;
 use hidpp::manager::{start_device_manager, DeviceSnapshot};
 use macro_engine::start_macro_engine;
 use tray::{start_tray, TrayEvent, TrayHandle};
@@ -160,6 +162,14 @@ fn main() -> eframe::Result<()> {
         t.request_repaint_if_visible();
     }));
 
+    let flow = start_flow_manager(
+        config.flow.clone(),
+        Arc::new(|| {
+            let t = TrayHandle;
+            t.request_repaint_if_visible();
+        }),
+    );
+
     let app_icon = egui::IconData {
         rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
         width: 64,
@@ -190,6 +200,7 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(LogiLiteApp::new(
                 cc,
                 manager,
+                flow,
                 tray,
                 tray_rx,
                 config,
