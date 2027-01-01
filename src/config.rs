@@ -71,6 +71,8 @@ pub struct FlowConfig {
     pub port: u16,
     #[serde(default)]
     pub peer_ip: String,
+    #[serde(default)]
+    pub peer_name: String,
     #[serde(default = "default_flow_pin")]
     pub pin: String,
     #[serde(default = "default_true")]
@@ -92,6 +94,7 @@ impl Default for FlowConfig {
             edge: FlowEdge::Right,
             port: default_flow_port(),
             peer_ip: String::new(),
+            peer_name: String::new(),
             pin: default_flow_pin(),
             sync_clipboard: true,
         }

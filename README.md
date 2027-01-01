@@ -69,6 +69,7 @@ cargo build --release
 
 ## 最近更新日志
 
+- **v0.7.1** — 修复 G-Flow 三项局域网实战问题：升级为多网卡子网定向广播 + 主动 UDP 单播 + `/24` 并行 TCP 三通道自动发现（过滤 TUN/Fake-IP 虚拟网卡）；新增受控端主机名持久化与 DHCP 换 IP 自动找回 + 指数退避；彻底消除修改目标 IP 后钩子卸载与跨代竞态导致的鼠标不跨屏问题。
 - **v0.7.0** — 使用 **Windows 11 Fluent Design（WinUI 3 设置应用风格）** 完整重写界面：原生 DWM 暗色标题栏与圆角、`NavigationView` 侧栏与矢量图标、`#60CDFF` 选中指示条、Fluent `ToggleSwitch` 开关、独立设置页及雷蛇诊断信息优化。
 - **v0.6.1** — 通过 Win32 COM `ITaskbarList::AddTab / DeleteTab` 修复静默启动后打开主窗口时任务栏无图标的问题，同时保持托盘隐藏态 **0% CPU** 机制。
 - **v0.6.0** — 新增内置 **G-Flow** 局域网跨屏键鼠共享（兼容罗技/雷蛇及任意键鼠），支持左/右屏幕边缘无缝切换、UDP 自动发现、跨机文字剪贴板同步与 `Ctrl + Alt + Esc` 紧急回归。

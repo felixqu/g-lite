@@ -1,19 +1,22 @@
 //! G-Flow: Ultra-lightweight native Windows LAN software KVM (mouse/keyboard sharing,
-//! UDP auto-discovery, and text clipboard sync) with 0% CPU overhead when disabled.
+//! 3-channel LAN auto-discovery, DHCP IP auto-recovery, and text clipboard sync)
+//! with 0% CPU overhead when disabled.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::mem::size_of;
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::NetworkManagement::IpHelper::{GetIpAddrTable, MIB_IPADDRTABLE};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
     SetClipboardData,
@@ -37,16 +40,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
-use crate::config::{FlowConfig, FlowEdge, FlowRole};
+use crate::config::{AppConfig, FlowConfig, FlowEdge, FlowRole};
 
 const DISCOVERY_PORT: u16 = 24801;
 const CF_UNICODETEXT: u32 = 13;
 const LLMHF_INJECTED: u32 = 0x0000_0001;
 const MAX_CLIPBOARD_BYTES: usize = 512 * 1024;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 // Binary wire packet kinds
 const PKT_HELLO: u8 = 0x01;
 const PKT_HELLO_ACK: u8 = 0x02;
+const PKT_PROBE: u8 = 0x03;
 const PKT_ENTER: u8 = 0x10;
 const PKT_LEAVE: u8 = 0x11;
 const PKT_MOUSE_MOVE_REL: u8 = 0x20;
@@ -56,6 +61,11 @@ const PKT_KEY_EVENT: u8 = 0x23;
 const PKT_CLIPBOARD_TEXT: u8 = 0x30;
 const PKT_PING: u8 = 0x40;
 const PKT_PONG: u8 = 0x41;
+
+enum FlowCmd {
+    ApplyConfig(FlowConfig),
+    TriggerScan,
+}
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredPeer {
@@ -70,6 +80,7 @@ pub struct FlowSnapshot {
     pub role: FlowRole,
     pub connected: bool,
     pub remote_active: bool,
+    pub scanning: bool,
     pub peer_name: String,
     pub status: String,
     pub local_ip: String,
@@ -82,6 +93,7 @@ impl Default for FlowSnapshot {
             role: FlowRole::Disabled,
             connected: false,
             remote_active: false,
+            scanning: false,
             peer_name: String::new(),
             status: "未启用".into(),
             local_ip: detect_local_lan_ip(),
@@ -92,12 +104,22 @@ impl Default for FlowSnapshot {
 
 pub struct FlowHandle {
     pub snapshot: Arc<Mutex<FlowSnapshot>>,
-    cfg_tx: Sender<FlowConfig>,
+    cmd_tx: Sender<FlowCmd>,
+    updated_peer: Arc<Mutex<Option<(String, String)>>>,
 }
 
 impl FlowHandle {
     pub fn apply_config(&self, cfg: FlowConfig) {
-        let _ = self.cfg_tx.send(cfg);
+        let _ = self.cmd_tx.send(FlowCmd::ApplyConfig(cfg));
+    }
+
+    pub fn trigger_scan(&self) {
+        let _ = self.cmd_tx.send(FlowCmd::TriggerScan);
+    }
+
+    /// Consume any newly resolved/recovered `(peer_ip, peer_name)` persisted by background workers.
+    pub fn take_updated_peer(&self) -> Option<(String, String)> {
+        self.updated_peer.lock().ok().and_then(|mut g| g.take())
     }
 }
 
@@ -110,6 +132,7 @@ struct HookShared {
     anchor_x: AtomicI32,
     anchor_y: AtomicI32,
     hook_thread_id: AtomicU32,
+    hook_handle: Mutex<Option<JoinHandle<()>>>,
     out_tx: Mutex<Option<Sender<Vec<u8>>>>,
     last_edge_push: Mutex<Instant>,
 }
@@ -124,6 +147,7 @@ fn hook_state() -> &'static HookShared {
         anchor_x: AtomicI32::new(500),
         anchor_y: AtomicI32::new(500),
         hook_thread_id: AtomicU32::new(0),
+        hook_handle: Mutex::new(None),
         out_tx: Mutex::new(None),
         last_edge_push: Mutex::new(Instant::now() - Duration::from_secs(5)),
     })
@@ -174,11 +198,91 @@ fn virtual_screen_rect() -> (i32, i32, i32, i32) {
     }
 }
 
+fn is_fake_or_local_ip(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    // 0.0.0.0, loopback 127.x, link-local 169.254.x, Clash Fake-IP / TUN 198.18.0.0/15
+    ip.is_unspecified()
+        || ip.is_loopback()
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || ip.is_multicast()
+        || ip.is_broadcast()
+}
+
+fn is_private_lan_ip(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    (o[0] == 192 && o[1] == 168)
+        || o[0] == 10
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+}
+
+/// Enumerate real LAN IPv4 addresses and subnet masks via Win32 GetIpAddrTable,
+/// filtering out loopback, APIPA, and proxy TUN/Fake-IP adapters (198.18.0.0/15).
+fn enumerate_lan_ipv4() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut size = 0u32;
+        let rc = GetIpAddrTable(null_mut(), &mut size, 0);
+        if (rc != ERROR_INSUFFICIENT_BUFFER && rc != 0) || size == 0 {
+            return out;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetIpAddrTable(buf.as_mut_ptr() as *mut MIB_IPADDRTABLE, &mut size, 0) != 0 {
+            return out;
+        }
+        let tbl = buf.as_ptr() as *const MIB_IPADDRTABLE;
+        let count = (*tbl).dwNumEntries as usize;
+        let base = (*tbl).table.as_ptr();
+        for i in 0..count {
+            let row = *base.add(i);
+            let ip = Ipv4Addr::from(row.dwAddr.to_ne_bytes());
+            let mask = Ipv4Addr::from(row.dwMask.to_ne_bytes());
+            if !is_fake_or_local_ip(ip) {
+                out.push((ip, mask));
+            }
+        }
+    }
+    // Prefer RFC1918 LAN addresses first (192.168/16, 10/8, 172.16/12)
+    out.sort_by_key(|(ip, _)| {
+        let o = ip.octets();
+        if o[0] == 192 && o[1] == 168 {
+            0u8
+        } else if o[0] == 10 {
+            1u8
+        } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+            2u8
+        } else {
+            3u8
+        }
+    });
+    out
+}
+
+fn subnet_broadcast(ip: Ipv4Addr, mask: Ipv4Addr) -> Ipv4Addr {
+    let ip_u = u32::from(ip);
+    let mask_u = u32::from(mask);
+    if mask_u == 0 || mask_u == u32::MAX {
+        return Ipv4Addr::BROADCAST;
+    }
+    Ipv4Addr::from((ip_u & mask_u) | !mask_u)
+}
+
 fn detect_local_lan_ip() -> String {
+    let addrs = enumerate_lan_ipv4();
+    if let Some((ip, _)) = addrs.iter().find(|(ip, _)| is_private_lan_ip(*ip)) {
+        return ip.to_string();
+    }
+    if let Some((ip, _)) = addrs.first() {
+        return ip.to_string();
+    }
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("8.8.8.8:80").is_ok() {
+        if sock.connect("192.168.1.1:80").is_ok() {
             if let Ok(addr) = sock.local_addr() {
-                return addr.ip().to_string();
+                if let std::net::IpAddr::V4(v4) = addr.ip() {
+                    if !is_fake_or_local_ip(v4) {
+                        return v4.to_string();
+                    }
+                }
             }
         }
     }
@@ -196,6 +300,76 @@ fn hash_str(s: &str) -> u64 {
     let mut h = DefaultHasher::new();
     s.hash(&mut h);
     h.finish()
+}
+
+fn bind_udp_retry(port: u16) -> Option<UdpSocket> {
+    for _ in 0..10 {
+        if let Ok(sock) = UdpSocket::bind(("0.0.0.0", port)) {
+            return Some(sock);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+fn bind_tcp_retry(port: u16) -> Option<TcpListener> {
+    for _ in 0..10 {
+        if let Ok(listener) = TcpListener::bind(("0.0.0.0", port)) {
+            return Some(listener);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+fn upsert_discovered_peer(
+    snapshot: &Arc<Mutex<FlowSnapshot>>,
+    name: String,
+    ip: String,
+    port: u16,
+    on_update: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let mut changed = false;
+    {
+        let mut s = snapshot.lock().unwrap();
+        if let Some(p) = s
+            .discovered_peers
+            .iter_mut()
+            .find(|p| p.ip == ip && p.port == port)
+        {
+            if p.name != name {
+                p.name = name;
+                changed = true;
+            }
+            p.last_seen = Instant::now();
+        } else {
+            // If the same machine switched DHCP IP, replace its stale entry cleanly
+            if !name.is_empty() {
+                s.discovered_peers
+                    .retain(|p| !p.name.eq_ignore_ascii_case(&name));
+            }
+            s.discovered_peers.push(DiscoveredPeer {
+                name,
+                ip,
+                port,
+                last_seen: Instant::now(),
+            });
+            changed = true;
+        }
+    }
+    if changed {
+        on_update();
+    }
+}
+
+fn parse_client_beacon(text: &str) -> Option<(String, u16)> {
+    let parts: Vec<&str> = text.trim().split('|').collect();
+    if parts.len() == 3 && parts[0] == "GLITE_FLOW_CLIENT" {
+        let name = parts[1].trim().to_string();
+        let port = parts[2].trim().parse::<u16>().unwrap_or(24800);
+        return Some((name, port));
+    }
+    None
 }
 
 // ---- Win32 Clipboard Helpers (CF_UNICODETEXT) ----
@@ -261,35 +435,88 @@ pub fn start_flow_manager(
     on_update: Arc<dyn Fn() + Send + Sync>,
 ) -> FlowHandle {
     let snapshot = Arc::new(Mutex::new(FlowSnapshot::default()));
-    let (cfg_tx, cfg_rx) = mpsc::channel::<FlowConfig>();
+    let updated_peer = Arc::new(Mutex::new(None));
+    let (cmd_tx, cmd_rx) = mpsc::channel::<FlowCmd>();
 
     let snap_bg = Arc::clone(&snapshot);
+    let peer_bg = Arc::clone(&updated_peer);
     thread::Builder::new()
         .name("g-flow-supervisor".into())
-        .spawn(move || supervisor_loop(initial_config, cfg_rx, snap_bg, on_update))
+        .spawn(move || supervisor_loop(initial_config, cmd_rx, snap_bg, peer_bg, on_update))
         .expect("failed to spawn g-flow supervisor");
 
-    FlowHandle { snapshot, cfg_tx }
+    FlowHandle {
+        snapshot,
+        cmd_tx,
+        updated_peer,
+    }
 }
 
 fn supervisor_loop(
     mut current_cfg: FlowConfig,
-    cfg_rx: Receiver<FlowConfig>,
+    cmd_rx: Receiver<FlowCmd>,
     snapshot: Arc<Mutex<FlowSnapshot>>,
+    updated_peer: Arc<Mutex<Option<(String, String)>>>,
     on_update: Arc<dyn Fn() + Send + Sync>,
 ) {
     let generation = Arc::new(AtomicU64::new(1));
-    spawn_role_workers(&current_cfg, &generation, &snapshot, &on_update);
+    let scan_flag = Arc::new(AtomicBool::new(false));
+    spawn_role_workers(
+        &current_cfg,
+        &generation,
+        &scan_flag,
+        &snapshot,
+        &updated_peer,
+        &on_update,
+    );
 
-    while let Ok(new_cfg) = cfg_rx.recv() {
-        if new_cfg == current_cfg {
-            continue;
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            FlowCmd::TriggerScan => {
+                if current_cfg.role == FlowRole::Host {
+                    scan_flag.store(true, Ordering::SeqCst);
+                }
+            }
+            FlowCmd::ApplyConfig(new_cfg) => {
+                let old_role = current_cfg.role;
+                if new_cfg == current_cfg {
+                    continue;
+                }
+                current_cfg = new_cfg;
+                // Bump generation so all previous role workers exit cleanly
+                generation.fetch_add(1, Ordering::SeqCst);
+                scan_flag.store(false, Ordering::SeqCst);
+
+                if current_cfg.role == FlowRole::Host {
+                    // Keep the hook thread alive when staying on Host to avoid unload/reload races;
+                    // just clear active state and update edge atomically.
+                    let hs = hook_state();
+                    hs.connected.store(false, Ordering::SeqCst);
+                    hs.remote_active.store(false, Ordering::SeqCst);
+                    if let Ok(mut g) = hs.out_tx.lock() {
+                        *g = None;
+                    }
+                    hs.edge.store(
+                        if current_cfg.edge == FlowEdge::Left { 0 } else { 1 },
+                        Ordering::SeqCst,
+                    );
+                    if old_role != FlowRole::Host {
+                        start_host_hook();
+                    }
+                } else {
+                    stop_host_hook();
+                }
+
+                spawn_role_workers(
+                    &current_cfg,
+                    &generation,
+                    &scan_flag,
+                    &snapshot,
+                    &updated_peer,
+                    &on_update,
+                );
+            }
         }
-        current_cfg = new_cfg;
-        // Bump generation so all previous role workers exit cleanly
-        generation.fetch_add(1, Ordering::SeqCst);
-        stop_host_hook();
-        spawn_role_workers(&current_cfg, &generation, &snapshot, &on_update);
     }
     generation.fetch_add(1, Ordering::SeqCst);
     stop_host_hook();
@@ -298,7 +525,9 @@ fn supervisor_loop(
 fn spawn_role_workers(
     cfg: &FlowConfig,
     generation: &Arc<AtomicU64>,
+    scan_flag: &Arc<AtomicBool>,
     snapshot: &Arc<Mutex<FlowSnapshot>>,
+    updated_peer: &Arc<Mutex<Option<(String, String)>>>,
     on_update: &Arc<dyn Fn() + Send + Sync>,
 ) {
     let gen = generation.load(Ordering::SeqCst);
@@ -308,9 +537,9 @@ fn spawn_role_workers(
         s.role = cfg.role;
         s.connected = false;
         s.remote_active = false;
+        s.scanning = false;
         s.peer_name.clear();
         s.local_ip = local_ip;
-        s.discovered_peers.clear();
         s.status = match cfg.role {
             FlowRole::Disabled => "未启用（后台零占用）".into(),
             FlowRole::Host => {
@@ -337,7 +566,7 @@ fn spawn_role_workers(
             );
             start_host_hook();
 
-            // 1. UDP Discovery listener
+            // 1. UDP Discovery listener (passive broadcasts on 24801)
             let gen_disc = Arc::clone(generation);
             let snap_disc = Arc::clone(snapshot);
             let upd_disc = Arc::clone(on_update);
@@ -346,18 +575,22 @@ fn spawn_role_workers(
                 .spawn(move || host_discovery_loop(gen, gen_disc, snap_disc, upd_disc))
                 .ok();
 
-            // 2. TCP connector loop
+            // 2. TCP connector + active discovery & DHCP auto-recovery loop
             let cfg_c = cfg.clone();
             let gen_c = Arc::clone(generation);
+            let scan_c = Arc::clone(scan_flag);
             let snap_c = Arc::clone(snapshot);
+            let peer_c = Arc::clone(updated_peer);
             let upd_c = Arc::clone(on_update);
             thread::Builder::new()
                 .name("g-flow-host-net".into())
-                .spawn(move || host_network_loop(cfg_c, gen, gen_c, snap_c, upd_c))
+                .spawn(move || {
+                    host_network_loop(cfg_c, gen, gen_c, scan_c, snap_c, peer_c, upd_c)
+                })
                 .ok();
         }
         FlowRole::Client => {
-            // 1. UDP beacon broadcaster
+            // 1. UDP beacon broadcaster + active DISCOVER responder on 24801
             let port = cfg.port;
             let gen_b = Arc::clone(generation);
             thread::Builder::new()
@@ -378,18 +611,56 @@ fn spawn_role_workers(
     }
 }
 
-// ---- UDP Auto-Discovery ----
+// ---- 3-Channel LAN Auto-Discovery ----
 
+/// Client side:
+/// - Channel A: directed subnet broadcast + global broadcast from every real LAN NIC every 2s.
+/// - Channel B: listen on UDP 24801 for `GLITE_FLOW_DISCOVER` and unicast reply to sender.
 fn client_beacon_loop(tcp_port: u16, my_gen: u64, generation: Arc<AtomicU64>) {
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-        return;
-    };
-    let _ = sock.set_broadcast(true);
     let host = local_hostname();
     let msg = format!("GLITE_FLOW_CLIENT|{}|{}", host, tcp_port);
 
+    // Channel B responder thread (unicast reply penetrates Host inbound broadcast filters)
+    let gen_resp = Arc::clone(&generation);
+    let reply_msg = msg.clone();
+    thread::Builder::new()
+        .name("g-flow-client-responder".into())
+        .spawn(move || {
+            let Some(sock) = bind_udp_retry(DISCOVERY_PORT) else {
+                return;
+            };
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
+            let mut buf = [0u8; 256];
+            while gen_resp.load(Ordering::SeqCst) == my_gen {
+                if let Ok((n, src)) = sock.recv_from(&mut buf) {
+                    if let Ok(text) = std::str::from_utf8(&buf[..n]) {
+                        if text.trim() == "GLITE_FLOW_DISCOVER" {
+                            let _ = sock.send_to(reply_msg.as_bytes(), src);
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
+
     while generation.load(Ordering::SeqCst) == my_gen {
-        let _ = sock.send_to(msg.as_bytes(), ("255.255.255.255", DISCOVERY_PORT));
+        let lan_nics = enumerate_lan_ipv4();
+        let mut sent_any = false;
+        for (ip, mask) in &lan_nics {
+            let bcast = subnet_broadcast(*ip, *mask);
+            if let Ok(sock) = UdpSocket::bind((*ip, 0)) {
+                let _ = sock.set_broadcast(true);
+                let _ = sock.send_to(msg.as_bytes(), (bcast, DISCOVERY_PORT));
+                let _ = sock.send_to(msg.as_bytes(), (Ipv4Addr::BROADCAST, DISCOVERY_PORT));
+                sent_any = true;
+            }
+        }
+        if !sent_any {
+            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+                let _ = sock.set_broadcast(true);
+                let _ = sock.send_to(msg.as_bytes(), (Ipv4Addr::BROADCAST, DISCOVERY_PORT));
+            }
+        }
         for _ in 0..20 {
             if generation.load(Ordering::SeqCst) != my_gen {
                 return;
@@ -399,61 +670,44 @@ fn client_beacon_loop(tcp_port: u16, my_gen: u64, generation: Arc<AtomicU64>) {
     }
 }
 
+/// Host passive listener for UDP 24801 broadcasts from Clients.
 fn host_discovery_loop(
     my_gen: u64,
     generation: Arc<AtomicU64>,
     snapshot: Arc<Mutex<FlowSnapshot>>,
     on_update: Arc<dyn Fn() + Send + Sync>,
 ) {
-    let Ok(sock) = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)) else {
+    let Some(sock) = bind_udp_retry(DISCOVERY_PORT) else {
         return;
     };
     let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
     let mut buf = [0u8; 256];
-    let my_ip = detect_local_lan_ip();
 
     while generation.load(Ordering::SeqCst) == my_gen {
+        let my_ips: HashSet<String> = enumerate_lan_ipv4()
+            .into_iter()
+            .map(|(ip, _)| ip.to_string())
+            .collect();
+
         if let Ok((n, src)) = sock.recv_from(&mut buf) {
             if let Ok(text) = std::str::from_utf8(&buf[..n]) {
-                let parts: Vec<&str> = text.split('|').collect();
-                if parts.len() == 3 && parts[0] == "GLITE_FLOW_CLIENT" {
+                if let Some((name, port)) = parse_client_beacon(text) {
                     let ip = src.ip().to_string();
-                    if ip == my_ip || ip == "127.0.0.1" {
+                    if my_ips.contains(&ip) || ip == "127.0.0.1" {
                         continue;
                     }
-                    let name = parts[1].to_string();
-                    let port = parts[2].parse::<u16>().unwrap_or(24800);
-                    let mut changed = false;
-                    {
-                        let mut s = snapshot.lock().unwrap();
-                        if let Some(p) = s.discovered_peers.iter_mut().find(|p| p.ip == ip) {
-                            p.name = name;
-                            p.port = port;
-                            p.last_seen = Instant::now();
-                        } else {
-                            s.discovered_peers.push(DiscoveredPeer {
-                                name,
-                                ip,
-                                port,
-                                last_seen: Instant::now(),
-                            });
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        on_update();
-                    }
+                    upsert_discovered_peer(&snapshot, name, ip, port, &on_update);
                 }
             }
         }
 
-        // Expire peers unseen for > 12s
+        // Expire peers unseen for > 20s
         let mut pruned = false;
         {
             let mut s = snapshot.lock().unwrap();
             let before = s.discovered_peers.len();
             s.discovered_peers
-                .retain(|p| p.last_seen.elapsed() < Duration::from_secs(12));
+                .retain(|p| p.last_seen.elapsed() < Duration::from_secs(20));
             if s.discovered_peers.len() != before {
                 pruned = true;
             }
@@ -464,14 +718,174 @@ fn host_discovery_loop(
     }
 }
 
+/// Host active probe (Channel B: UDP unicast reply + Channel C: parallel /24 TCP probe fallback).
+fn run_active_lan_discovery(
+    port: u16,
+    pin: &str,
+    my_gen: u64,
+    generation: &Arc<AtomicU64>,
+    snapshot: &Arc<Mutex<FlowSnapshot>>,
+    on_update: &Arc<dyn Fn() + Send + Sync>,
+) {
+    if generation.load(Ordering::SeqCst) != my_gen {
+        return;
+    }
+    {
+        let mut s = snapshot.lock().unwrap();
+        s.scanning = true;
+    }
+    on_update();
+
+    let lan_nics = enumerate_lan_ipv4();
+    let my_ips: HashSet<Ipv4Addr> = lan_nics.iter().map(|(ip, _)| *ip).collect();
+
+    // Channel B: send UDP GLITE_FLOW_DISCOVER from an ephemeral port and read unicast replies
+    for (ip, mask) in &lan_nics {
+        if generation.load(Ordering::SeqCst) != my_gen {
+            break;
+        }
+        let bcast = subnet_broadcast(*ip, *mask);
+        if let Ok(sock) = UdpSocket::bind((*ip, 0)) {
+            let _ = sock.set_broadcast(true);
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
+            let _ = sock.send_to(b"GLITE_FLOW_DISCOVER", (bcast, DISCOVERY_PORT));
+            let _ = sock.send_to(b"GLITE_FLOW_DISCOVER", (Ipv4Addr::BROADCAST, DISCOVERY_PORT));
+
+            let deadline = Instant::now() + Duration::from_millis(320);
+            let mut buf = [0u8; 256];
+            while Instant::now() < deadline && generation.load(Ordering::SeqCst) == my_gen {
+                if let Ok((n, src)) = sock.recv_from(&mut buf) {
+                    if let Ok(text) = std::str::from_utf8(&buf[..n]) {
+                        if let Some((name, p)) = parse_client_beacon(text) {
+                            let peer_ip = src.ip().to_string();
+                            if !my_ips.contains(&match src.ip() {
+                                std::net::IpAddr::V4(v4) => v4,
+                                _ => Ipv4Addr::LOCALHOST,
+                            }) && peer_ip != "127.0.0.1"
+                            {
+                                upsert_discovered_peer(snapshot, name, peer_ip, p, on_update);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Channel C: parallel /24 TCP probe across real RFC1918 LAN subnets (bypasses UDP broadcast blocks!)
+    let mut targets: Vec<Ipv4Addr> = Vec::new();
+    let mut seen_prefixes: HashSet<[u8; 3]> = HashSet::new();
+    for (ip, _mask) in &lan_nics {
+        if !is_private_lan_ip(*ip) {
+            continue;
+        }
+        let o = ip.octets();
+        let prefix = [o[0], o[1], o[2]];
+        if !seen_prefixes.insert(prefix) {
+            continue;
+        }
+        for host in 1u8..=254u8 {
+            let cand = Ipv4Addr::new(o[0], o[1], o[2], host);
+            if !my_ips.contains(&cand) {
+                targets.push(cand);
+            }
+        }
+    }
+
+    if !targets.is_empty() && generation.load(Ordering::SeqCst) == my_gen {
+        let queue = Arc::new(Mutex::new(targets));
+        let workers = 32usize;
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let q = Arc::clone(&queue);
+            let gen_w = Arc::clone(generation);
+            let snap_w = Arc::clone(snapshot);
+            let upd_w = Arc::clone(on_update);
+            let pin_s = pin.trim().to_string();
+            handles.push(thread::spawn(move || {
+                while gen_w.load(Ordering::SeqCst) == my_gen {
+                    let next_ip = q.lock().ok().and_then(|mut v| v.pop());
+                    let Some(ip) = next_ip else {
+                        break;
+                    };
+                    if let Some(name) = probe_client_tcp(ip, port, &pin_s) {
+                        upsert_discovered_peer(&snap_w, name, ip.to_string(), port, &upd_w);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+
+    if generation.load(Ordering::SeqCst) == my_gen {
+        let mut s = snapshot.lock().unwrap();
+        s.scanning = false;
+    }
+    on_update();
+}
+
+/// Probe one IP:port via TCP to confirm it's a G-Lite Flow Client and read its hostname.
+fn probe_client_tcp(ip: Ipv4Addr, port: u16, pin: &str) -> Option<String> {
+    let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(180)).ok()?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+
+    let payload = format!("{}|{}", pin, local_hostname());
+    stream.write_all(&encode_packet(PKT_PROBE, payload.as_bytes())).ok()?;
+    match read_packet(&mut stream) {
+        Ok((PKT_HELLO_ACK, resp)) => {
+            let name = String::from_utf8_lossy(&resp).trim().to_string();
+            if name.is_empty() {
+                Some("G-Lite Client".into())
+            } else {
+                Some(name)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Resolve a hostname (supports bare NetBIOS/OpenWrt name and `.local` mDNS) to an IPv4 string.
+fn resolve_peer_host(target: &str, port: u16) -> Option<String> {
+    let t = target.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = t.parse::<Ipv4Addr>() {
+        return Some(ip.to_string());
+    }
+    let candidates = if t.contains('.') {
+        vec![t.to_string()]
+    } else {
+        vec![t.to_string(), format!("{}.local", t)]
+    };
+    for cand in candidates {
+        if let Ok(addrs) = (cand.as_str(), port).to_socket_addrs() {
+            for a in addrs {
+                if let std::net::IpAddr::V4(v4) = a.ip() {
+                    if !is_fake_or_local_ip(v4) {
+                        return Some(v4.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 // ---- Host Low-Level Hooks ----
 
 fn start_host_hook() {
     let hs = hook_state();
+    // If an old hook thread is still alive, wait only if it was signaled to quit; otherwise reuse it.
     if hs.hook_thread_id.load(Ordering::SeqCst) != 0 {
         return;
     }
-    thread::Builder::new()
+    let handle = thread::Builder::new()
         .name("g-flow-host-hook".into())
         .spawn(|| unsafe {
             let tid = GetCurrentThreadId();
@@ -497,6 +911,9 @@ fn start_host_hook() {
             hook_state().remote_active.store(false, Ordering::SeqCst);
         })
         .ok();
+    if let Ok(mut g) = hs.hook_handle.lock() {
+        *g = handle;
+    }
 }
 
 fn stop_host_hook() {
@@ -511,6 +928,11 @@ fn stop_host_hook() {
         unsafe {
             PostThreadMessageW(tid, WM_QUIT, 0, 0);
         }
+    }
+    // Wait for the hook thread to fully unhook & clear hook_thread_id before returning!
+    let handle = hs.hook_handle.lock().ok().and_then(|mut g| g.take());
+    if let Some(h) = handle {
+        let _ = h.join();
     }
 }
 
@@ -652,34 +1074,124 @@ unsafe extern "system" fn flow_key_proc(code: i32, wparam: WPARAM, lparam: LPARA
     CallNextHookEx(null_mut(), code, wparam, lparam)
 }
 
-// ---- Host TCP Connector & Session Loop ----
+// ---- Host TCP Connector, Auto-Recovery & Session Loop ----
+
+fn persist_recovered_peer(
+    new_ip: &str,
+    new_name: &str,
+    updated_peer: &Arc<Mutex<Option<(String, String)>>>,
+) {
+    let mut cfg = AppConfig::load();
+    let changed = cfg.flow.peer_ip != new_ip || (!new_name.is_empty() && cfg.flow.peer_name != new_name);
+    if changed {
+        cfg.flow.peer_ip = new_ip.to_string();
+        if !new_name.is_empty() {
+            cfg.flow.peer_name = new_name.to_string();
+        }
+        cfg.save();
+    }
+    if let Ok(mut g) = updated_peer.lock() {
+        *g = Some((new_ip.to_string(), new_name.to_string()));
+    }
+}
+
+fn find_peer_in_discovered(
+    snapshot: &Arc<Mutex<FlowSnapshot>>,
+    saved_name: &str,
+    port: u16,
+) -> Option<(String, String)> {
+    let s = snapshot.lock().ok()?;
+    if !saved_name.trim().is_empty() {
+        if let Some(p) = s
+            .discovered_peers
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(saved_name.trim()) && p.port == port)
+        {
+            return Some((p.ip.clone(), p.name.clone()));
+        }
+    } else if s.discovered_peers.len() == 1 && s.discovered_peers[0].port == port {
+        let p = &s.discovered_peers[0];
+        return Some((p.ip.clone(), p.name.clone()));
+    }
+    None
+}
 
 fn host_network_loop(
     cfg: FlowConfig,
     my_gen: u64,
     generation: Arc<AtomicU64>,
+    scan_flag: Arc<AtomicBool>,
     snapshot: Arc<Mutex<FlowSnapshot>>,
+    updated_peer: Arc<Mutex<Option<(String, String)>>>,
     on_update: Arc<dyn Fn() + Send + Sync>,
 ) {
+    let mut active_target = cfg.peer_ip.trim().to_string();
+    let mut saved_peer_name = cfg.peer_name.trim().to_string();
+    let mut consecutive_fails = 0u32;
+    let mut did_initial_scan = false;
+
     while generation.load(Ordering::SeqCst) == my_gen {
-        let target_ip = cfg.peer_ip.trim().to_string();
-        if target_ip.is_empty() {
-            thread::sleep(Duration::from_millis(500));
+        // Explicit scan request from UI or initial discovery when target IP is blank
+        let want_scan = scan_flag.swap(false, Ordering::SeqCst)
+            || (!did_initial_scan && active_target.is_empty());
+        if want_scan {
+            did_initial_scan = true;
+            run_active_lan_discovery(cfg.port, &cfg.pin, my_gen, &generation, &snapshot, &on_update);
+            if generation.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+            if active_target.is_empty() {
+                if let Some((ip, name)) = find_peer_in_discovered(&snapshot, &saved_peer_name, cfg.port) {
+                    active_target = ip;
+                    saved_peer_name = name;
+                }
+            }
+        }
+
+        if active_target.is_empty() {
+            // Wait up to 4s while watching for UDP discovery or manual scan trigger
+            for _ in 0..20 {
+                if generation.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                if scan_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                if !saved_peer_name.is_empty() {
+                    if let Some((ip, _)) =
+                        find_peer_in_discovered(&snapshot, &saved_peer_name, cfg.port)
+                    {
+                        active_target = ip;
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
             continue;
         }
 
-        let addr_str = format!("{}:{}", target_ip, cfg.port);
-        let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+        let resolved_ip = resolve_peer_host(&active_target, cfg.port);
+        let Some(connect_ip) = resolved_ip else {
+            consecutive_fails = consecutive_fails.saturating_add(1);
             {
                 let mut s = snapshot.lock().unwrap();
-                s.status = format!("无效的目标地址: {}", addr_str);
+                s.status = format!("无法解析目标地址: {}", active_target);
             }
             on_update();
+            thread::sleep(Duration::from_secs(3));
+            continue;
+        };
+
+        let addr_str = format!("{}:{}", connect_ip, cfg.port);
+        let Ok(addr) = addr_str.parse::<SocketAddr>() else {
             thread::sleep(Duration::from_secs(2));
             continue;
         };
 
         if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+            if generation.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
             let _ = stream.set_nodelay(true);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -690,6 +1202,7 @@ fn host_network_loop(
                 .write_all(&encode_packet(PKT_HELLO, hello.as_bytes()))
                 .is_err()
             {
+                consecutive_fails = consecutive_fails.saturating_add(1);
                 thread::sleep(Duration::from_secs(1));
                 continue;
             }
@@ -699,15 +1212,29 @@ fn host_network_loop(
                     String::from_utf8_lossy(&payload).trim().to_string()
                 }
                 _ => {
-                    {
+                    if generation.load(Ordering::SeqCst) == my_gen {
                         let mut s = snapshot.lock().unwrap();
                         s.status = "握手失败（请检查两台电脑的配对口令是否一致）".into();
+                        drop(s);
+                        on_update();
                     }
-                    on_update();
+                    consecutive_fails = consecutive_fails.saturating_add(1);
                     thread::sleep(Duration::from_secs(2));
                     continue;
                 }
             };
+
+            if generation.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+
+            consecutive_fails = 0;
+            // Remember peer hostname + live IP so future DHCP IP changes auto-recover seamlessly
+            if !peer_name.is_empty() && peer_name != "G-Lite Client" {
+                saved_peer_name = peer_name.clone();
+            }
+            active_target = connect_ip.clone();
+            persist_recovered_peer(&connect_ip, &saved_peer_name, &updated_peer);
 
             run_host_session(
                 stream,
@@ -718,24 +1245,150 @@ fn host_network_loop(
                 &snapshot,
                 &on_update,
             );
+        } else {
+            consecutive_fails = consecutive_fails.saturating_add(1);
         }
 
-        // Disconnected: always release remote capture!
+        // CRITICAL: Never let an outdated generation clobber the new generation's hook state!
+        if generation.load(Ordering::SeqCst) != my_gen {
+            return;
+        }
+
         hook_state().connected.store(false, Ordering::SeqCst);
         hook_state().remote_active.store(false, Ordering::SeqCst);
         if let Ok(mut g) = hook_state().out_tx.lock() {
             *g = None;
         }
-        if generation.load(Ordering::SeqCst) == my_gen {
+
+        // After 2 failed attempts to the old IP, automatically search for DHCP-changed IP!
+        let mut recovered = false;
+        if consecutive_fails >= 2 {
+            // 1. Check already-received UDP discovery beacons
+            if let Some((new_ip, new_name)) =
+                find_peer_in_discovered(&snapshot, &saved_peer_name, cfg.port)
             {
-                let mut s = snapshot.lock().unwrap();
-                s.connected = false;
-                s.remote_active = false;
-                s.peer_name.clear();
-                s.status = format!("等待连接 {}:{}...", target_ip, cfg.port);
+                if new_ip != connect_ip {
+                    active_target = new_ip.clone();
+                    if !new_name.is_empty() {
+                        saved_peer_name = new_name.clone();
+                    }
+                    persist_recovered_peer(&new_ip, &saved_peer_name, &updated_peer);
+                    consecutive_fails = 0;
+                    recovered = true;
+                }
             }
+
+            // 2. Try DNS / LLMNR / mDNS resolution by saved computer name
+            if !recovered && !saved_peer_name.is_empty() {
+                if let Some(new_ip) = resolve_peer_host(&saved_peer_name, cfg.port) {
+                    if new_ip != connect_ip {
+                        active_target = new_ip.clone();
+                        persist_recovered_peer(&new_ip, &saved_peer_name, &updated_peer);
+                        consecutive_fails = 0;
+                        recovered = true;
+                    }
+                }
+            }
+
+            // 3. Run active UDP + /24 parallel TCP scan every 3 failures (stops hammering stale IP!)
+            if !recovered && (consecutive_fails == 2 || consecutive_fails % 3 == 0) {
+                {
+                    let mut s = snapshot.lock().unwrap();
+                    s.connected = false;
+                    s.remote_active = false;
+                    s.peer_name.clear();
+                    s.status = if !saved_peer_name.is_empty() {
+                        format!("{} 失联，正在局域网自动查找新 IP...", saved_peer_name)
+                    } else {
+                        "连接失败，正在扫描局域网受控端...".into()
+                    };
+                }
+                on_update();
+
+                run_active_lan_discovery(
+                    cfg.port,
+                    &cfg.pin,
+                    my_gen,
+                    &generation,
+                    &snapshot,
+                    &on_update,
+                );
+                if generation.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+
+                if let Some((new_ip, new_name)) =
+                    find_peer_in_discovered(&snapshot, &saved_peer_name, cfg.port)
+                {
+                    if new_ip != connect_ip {
+                        active_target = new_ip.clone();
+                        if !new_name.is_empty() {
+                            saved_peer_name = new_name.clone();
+                        }
+                        persist_recovered_peer(&new_ip, &saved_peer_name, &updated_peer);
+                        consecutive_fails = 0;
+                        recovered = true;
+                    }
+                }
+            }
+        }
+
+        if recovered {
+            let mut s = snapshot.lock().unwrap();
+            s.status = format!("检测到 {} 新地址 {}，正在自动重连...", saved_peer_name, active_target);
+            drop(s);
             on_update();
-            thread::sleep(Duration::from_secs(2));
+            continue;
+        }
+
+        let backoff_secs = match consecutive_fails {
+            0..=1 => 2u64,
+            2 => 5,
+            3 => 10,
+            _ => 15,
+        };
+        {
+            let mut s = snapshot.lock().unwrap();
+            s.connected = false;
+            s.remote_active = false;
+            s.peer_name.clear();
+            s.status = if consecutive_fails >= 2 {
+                format!(
+                    "未连上 {}:{}（{}s 后自动重寻{}）",
+                    connect_ip,
+                    cfg.port,
+                    backoff_secs,
+                    if saved_peer_name.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", saved_peer_name)
+                    }
+                )
+            } else {
+                format!("等待连接 {}:{}...", connect_ip, cfg.port)
+            };
+        }
+        on_update();
+
+        // Interruptible backoff: wake early if manual scan clicked or UDP beacon arrives
+        for _ in 0..(backoff_secs * 5) {
+            if generation.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+            if scan_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            if !saved_peer_name.is_empty() {
+                if let Some((ip, _)) = find_peer_in_discovered(&snapshot, &saved_peer_name, cfg.port)
+                {
+                    if ip != connect_ip {
+                        active_target = ip;
+                        consecutive_fails = 0;
+                        break;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(200));
         }
     }
 }
@@ -798,7 +1451,6 @@ fn run_host_session(
     let mut last_remote_active = false;
 
     while alive.load(Ordering::Relaxed) && generation.load(Ordering::SeqCst) == my_gen {
-        // Track remote_active state changes for UI feedback + immediate clipboard push on Enter
         let cur_active = hook_state().remote_active.load(Ordering::Relaxed);
         if cur_active != last_remote_active {
             last_remote_active = cur_active;
@@ -814,7 +1466,6 @@ fn run_host_session(
             on_update();
         }
 
-        // Sync local clipboard changes to Client
         if cfg.sync_clipboard {
             let seq = unsafe { GetClipboardSequenceNumber() };
             if seq != last_clip_seq {
@@ -838,7 +1489,6 @@ fn run_host_session(
 
         match read_packet(&mut read_stream) {
             Ok((PKT_LEAVE, payload)) => {
-                // Client cursor returned across edge -> restore Host cursor at matching Y!
                 let y_ratio = if payload.len() >= 2 {
                     u16::from_be_bytes([payload[0], payload[1]])
                 } else {
@@ -894,12 +1544,13 @@ fn client_network_loop(
     snapshot: Arc<Mutex<FlowSnapshot>>,
     on_update: Arc<dyn Fn() + Send + Sync>,
 ) {
-    let Ok(listener) = TcpListener::bind(("0.0.0.0", cfg.port)) else {
-        {
+    let Some(listener) = bind_tcp_retry(cfg.port) else {
+        if generation.load(Ordering::SeqCst) == my_gen {
             let mut s = snapshot.lock().unwrap();
             s.status = format!("无法监听端口 {}（可能被占用）", cfg.port);
+            drop(s);
+            on_update();
         }
-        on_update();
         return;
     };
     let _ = listener.set_nonblocking(true);
@@ -912,9 +1563,9 @@ fn client_network_loop(
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-                // Verify Hello PIN
-                let host_name = match read_packet(&mut stream) {
-                    Ok((PKT_HELLO, payload)) => {
+                // Support both lightweight PKT_PROBE (discovery) and PKT_HELLO (session)
+                let (kind, host_name) = match read_packet(&mut stream) {
+                    Ok((k @ (PKT_HELLO | PKT_PROBE), payload)) => {
                         let text = String::from_utf8_lossy(&payload);
                         let mut parts = text.splitn(2, '|');
                         let pin = parts.next().unwrap_or("");
@@ -922,7 +1573,7 @@ fn client_network_loop(
                         if pin != cfg.pin.trim() {
                             continue;
                         }
-                        hname
+                        (k, hname)
                     }
                     _ => continue,
                 };
@@ -932,6 +1583,11 @@ fn client_network_loop(
                     .write_all(&encode_packet(PKT_HELLO_ACK, my_name.as_bytes()))
                     .is_err()
                 {
+                    continue;
+                }
+
+                // Pure discovery probe -> reply with hostname and return immediately
+                if kind == PKT_PROBE {
                     continue;
                 }
 
@@ -986,12 +1642,11 @@ fn run_client_session(
     on_update();
 
     let mut active = false;
-    let mut host_edge = 1u8; // 0 = Host Left (so Client returns on Right), 1 = Host Right (Client returns on Left)
+    let mut host_edge = 1u8;
     let mut last_clip_seq = unsafe { GetClipboardSequenceNumber() };
     let mut last_remote_clip_hash = 0u64;
 
     while generation.load(Ordering::SeqCst) == my_gen {
-        // Sync local Client clipboard back to Host
         if cfg.sync_clipboard {
             let seq = unsafe { GetClipboardSequenceNumber() };
             if seq != last_clip_seq {
@@ -1019,7 +1674,6 @@ fn run_client_session(
                     host_edge = payload[0];
                     let y_ratio = u16::from_be_bytes([payload[1], payload[2]]);
                     let (vx, vy, vw, vh) = virtual_screen_rect();
-                    // Enter from opposite edge of Host
                     let x = if host_edge == 1 { vx + 4 } else { vx + vw - 5 };
                     let y = vy + (((y_ratio as f64) / 65535.0) * (vh as f64)).round() as i32;
                     unsafe {
@@ -1046,7 +1700,6 @@ fn run_client_session(
                     let nx = pt.x + dx;
                     let ny = pt.y + dy;
 
-                    // Check if user pushed back across the return edge
                     let leaving = if host_edge == 1 {
                         nx < vx && dx < 0
                     } else {

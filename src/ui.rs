@@ -249,6 +249,16 @@ impl eframe::App for LogiLiteApp {
         let snap = self.manager.snapshot.lock().unwrap().clone();
         let flow_snap = self.flow.snapshot.lock().unwrap().clone();
 
+        // Sync any DHCP-recovered peer IP/name discovered by background G-Flow workers
+        if let Some((ip, name)) = self.flow.take_updated_peer() {
+            if !ip.is_empty() {
+                self.config.flow.peer_ip = ip;
+            }
+            if !name.is_empty() {
+                self.config.flow.peer_name = name;
+            }
+        }
+
         // Ensure a valid device is selected
         if self.selected_device_id.is_none()
             || !snap
@@ -1471,17 +1481,37 @@ impl LogiLiteApp {
                     fluent_divider(ui);
                     ui.add_space(10.0);
 
-                    ui.label(
-                        RichText::new("局域网发现的受控端（UDP 24801 自动广播）")
-                            .size(12.0)
-                            .color(TEXT_TERTIARY),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("局域网发现的受控端（UDP 广播 + 主动单播 + TCP 扫描）")
+                                .size(12.0)
+                                .color(TEXT_TERTIARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let scan_label = if snap.scanning {
+                                "扫描中..."
+                            } else {
+                                "立即扫描局域网"
+                            };
+                            if ui
+                                .add_enabled(
+                                    !snap.scanning,
+                                    fluent_std_button(scan_label, Vec2::new(108.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                self.flow.trigger_scan();
+                            }
+                        });
+                    });
                     ui.add_space(6.0);
                     if snap.discovered_peers.is_empty() {
                         ui.label(
-                            RichText::new(
-                                "暂未发现受控端（请确保另一台电脑已开启「受控端」且防火墙放行专用网络）",
-                            )
+                            RichText::new(if snap.scanning {
+                                "正在多通道扫描局域网受控端..."
+                            } else {
+                                "暂未发现受控端（请确认另一台电脑已开启「受控端」且防火墙放行专用网络，或点击右上角扫描）"
+                            })
                             .size(12.0)
                             .color(TEXT_TERTIARY),
                         );
@@ -1515,6 +1545,7 @@ impl LogiLiteApp {
                                             };
                                             if ui.add(btn).clicked() {
                                                 self.config.flow.peer_ip = peer.ip.clone();
+                                                self.config.flow.peer_name = peer.name.clone();
                                                 self.config.flow.port = peer.port;
                                                 changed = true;
                                             }
@@ -1527,11 +1558,11 @@ impl LogiLiteApp {
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("受控端 IP").size(12.5).color(TEXT_SECONDARY));
+                        ui.label(RichText::new("目标地址").size(12.5).color(TEXT_SECONDARY));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.config.flow.peer_ip)
-                                .hint_text("例如 192.168.10.25")
-                                .desired_width(150.0),
+                                .hint_text("IP 或电脑名，如 192.168.10.25")
+                                .desired_width(185.0),
                         );
                         ui.add_space(8.0);
                         ui.label(RichText::new("端口").size(12.5).color(TEXT_SECONDARY));
@@ -1545,6 +1576,18 @@ impl LogiLiteApp {
                                 .desired_width(90.0),
                         );
                     });
+
+                    if !self.config.flow.peer_name.trim().is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "已绑定受控端主机名：{}（DHCP 换 IP 后将自动追踪新地址）",
+                                self.config.flow.peer_name
+                            ))
+                            .size(11.5)
+                            .color(TEXT_TERTIARY),
+                        );
+                    }
 
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
