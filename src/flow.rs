@@ -28,7 +28,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, VK_CONTROL, VK_ESCAPE, VK_MENU,
+    MOUSEEVENTF_XUP, MOUSEINPUT, VK_BACK, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
@@ -1041,11 +1042,13 @@ unsafe extern "system" fn flow_key_proc(code: i32, wparam: WPARAM, lparam: LPARA
             if (kb.flags & LLKHF_INJECTED) == 0 {
                 let msg = wparam as u32;
                 let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-                // Failsafe emergency return to Host: Ctrl + Alt + Esc
-                if !is_up && kb.vkCode == VK_ESCAPE as u32 {
+                // Failsafe emergency return to Host: Ctrl + Alt + Backspace
+                // (avoids conflict with Argus's Ctrl + Alt + Esc)
+                if !is_up && kb.vkCode == VK_BACK as u32 {
                     let ctrl = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
                     let alt = (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
                     if ctrl && alt {
+                        send_hook_pkt(encode_packet(PKT_LEAVE, &[]));
                         hs.remote_active.store(false, Ordering::SeqCst);
                         if let Ok(mut t) = hs.last_edge_push.lock() {
                             *t = Instant::now();
@@ -1458,7 +1461,7 @@ fn run_host_session(
                 let mut s = snapshot.lock().unwrap();
                 s.remote_active = cur_active;
                 s.status = if cur_active {
-                    format!("正在控制 {}（移回边缘或 Ctrl+Alt+Esc 返回）", peer_name)
+                    format!("正在控制 {}（移回边缘或 Ctrl+Alt+Backspace 返回）", peer_name)
                 } else {
                     format!("已连接受控端 {}（鼠标触碰边缘即可跨屏）", peer_name)
                 };
@@ -1746,6 +1749,17 @@ fn run_client_session(
                     inject_key(vk, scan, (flags & 0x01) != 0, (flags & 0x02) != 0);
                 }
             }
+            Ok((PKT_LEAVE, _)) => {
+                // Host forcibly recalled control (e.g. Ctrl+Alt+Backspace) -> release stuck modifiers
+                active = false;
+                release_all_modifiers();
+                {
+                    let mut s = snapshot.lock().unwrap();
+                    s.remote_active = false;
+                    s.status = format!("已连接主控端 {}", host_label);
+                }
+                on_update();
+            }
             Ok((PKT_CLIPBOARD_TEXT, payload)) => {
                 if cfg.sync_clipboard {
                     if let Ok(text) = String::from_utf8(payload) {
@@ -1843,6 +1857,21 @@ fn inject_mouse_wheel(delta: i16, horizontal: bool) {
             },
         };
         SendInput(1, &input, size_of::<INPUT>() as i32);
+    }
+}
+
+fn release_all_modifiers() {
+    for &vk in &[
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LMENU,
+        VK_RMENU,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LWIN,
+        VK_RWIN,
+    ] {
+        inject_key(vk, 0, true, matches!(vk, VK_RCONTROL | VK_RMENU | VK_LWIN | VK_RWIN));
     }
 }
 

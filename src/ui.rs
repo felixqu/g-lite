@@ -1436,7 +1436,7 @@ impl LogiLiteApp {
                     );
                     ui.add_space(16.0);
                     ui.label(
-                        RichText::new("紧急回归热键：Ctrl + Alt + Esc")
+                        RichText::new("紧急回归热键：Ctrl + Alt + Backspace")
                             .size(11.5)
                             .color(TEXT_TERTIARY),
                     );
